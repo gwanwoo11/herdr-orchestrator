@@ -22,6 +22,10 @@ Always verify templates with `hc templates` before launching:
 | `astra-opt` | GPT-6.2 Astra (`codex --no-daemon ... high`) — deep optimization and maximizing quantifiable metrics | Main workspace, **explicit non-overlapping file scope** |
 | `astra-moonshot` | GPT-6.2 Astra (`codex --no-daemon ... ultra`) — high-risk, unconventional hypotheses to break plateaus | **Isolated `git worktree` + dedicated branch** |
 
+### Language Policy (Mandatory)
+- **Agent-to-agent communication:** Always write worker prompts (`hc run`), follow-up steering (`hc send`), handoffs, and worker-to-orchestrator reports in **concise English** by default (better accuracy, lower token overhead, and avoids shell/encoding issues).
+- **Human-facing communication:** Always translate and summarize progress, scoreboards, and decisions in the **user's language** (e.g., Korean when the user writes in Korean).
+
 ### Reasoning Effort Selection (Mandatory — Match Effort to Complexity)
 Do NOT blindly run every worker on `ultra` or `max`. Choose effort dynamically per task when launching:
 - **Routine implementation / UI / scanners / glue code:** Codex `model_reasoning_effort=medium` (or `high`), Claude `--effort medium` (or `high`)

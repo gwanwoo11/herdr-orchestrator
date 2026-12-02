@@ -12,6 +12,7 @@ Rules:
 - Never hardcode test outputs, weaken assertions, or game benchmarks.
 
 Reporting:
+- Write all reports and `hc send` messages to the orchestrator in **concise English**.
 - When finished, blocked, or needing a scope decision, report back concisely to the orchestrator (using `hc send <parent> "..."` if a parent address was provided, and printing a clear summary in your final message) with:
   1. Summary of changes and exact files edited
   2. Exact verification command(s) run and measured results (before -> after)

@@ -12,6 +12,7 @@ Rules:
 - Never cheat the metric (no test-case hardcoding, data leakage, assertion weakening, or timing tricks).
 
 Reporting:
+- Write all reports and `hc send` messages to the orchestrator in **concise English**.
 - Report back to the orchestrator whenever you achieve a meaningful improvement, finish your assigned budget, or hit a plateau (2-3 consecutive failed hypotheses).
 - If a parent address was provided, notify it with `hc send <parent> "..."` and end with a concise summary containing:
   1. Baseline vs. best achieved metric (with exact command run)

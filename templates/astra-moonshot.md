@@ -13,6 +13,7 @@ Rules:
 - Never game or bypass the benchmark.
 
 Reporting:
+- Write all reports and `hc send` messages to the orchestrator in **concise English**.
 - Whether the moonshot succeeds or disproves a big hypothesis, report back concisely (using `hc send <parent> "..."` if a parent address was provided, plus a clear final summary) with:
   1. Core unconventional hypothesis tested
   2. Measured result vs. baseline (exact command and numbers)
