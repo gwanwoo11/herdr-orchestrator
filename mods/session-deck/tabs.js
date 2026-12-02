@@ -3,7 +3,7 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import * as nativeBase from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { spaces, panes, terminals, focused, checking, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -17,10 +17,109 @@ function find(node, id) {
 export function initTabs() {
     this.pressed = null;
     this.scroll = nativeBase.ScrollHandle?.new() || null;
+    this.dockSeen = new Set();
+    this.dockQueue = [];
+    this.dockRunning = false;
+    this.overflowTabs = {};
     try {
       const saved=JSON.parse(localStorage.getItem("panels") ?? "{}");
       this.panels=saved&&typeof saved==="object"&&!Array.isArray(saved)?saved:{};
     } catch (_) { this.panels={}; }
+}
+
+// Auto-dock newly spawned worker sub-agents (local OR remote) in a clean layout:
+// 1st worker: split right of lead; 2nd-3rd: stack down in the right column (max 4 panes/tab);
+// 4th+ workers: overflow into new tabs (2x2, max 4 panes per overflow tab).
+function scanAutoDock(cx) {
+  const allPanes = panes();
+  const inPane = new Set(allPanes.map(p => p.terminal).filter(Boolean));
+  const live = terminals();
+  for (const t of live) {
+    if (inPane.has(t.address)) { this.dockSeen.add(t.address); continue; }
+    if (t.state !== "live" || !t.parent || this.dockSeen.has(t.address)) continue;
+    const dock = t.labels?.["herdr.dock"];
+    if (dock === "off" || dock === "none") { this.dockSeen.add(t.address); continue; }
+    const want = dock === "auto" || Boolean(t.program?.agent) || Boolean(t.template);
+    if (!want) continue;
+    // Wait until the parent actually has a pane in Herdr.
+    if (!allPanes.some(p => p.terminal === t.parent)) continue;
+    this.dockSeen.add(t.address);
+    this.dockQueue.push({ address: t.address, parent: t.parent });
+  }
+  if (this.dockQueue.length && !this.dockRunning) drainAutoDock.call(this, cx);
+}
+
+function drainAutoDock(cx) {
+  this.dockRunning = true;
+  cx.spawn(async cx => {
+    const orig = focused();
+    try {
+      while (this.dockQueue.length) {
+        const item = this.dockQueue.shift();
+        const curTerm = terminals().find(t => t.address === item.address);
+        if (!curTerm || curTerm.state !== "live") continue;
+        if (panes().some(p => p.terminal === item.address)) continue;
+
+        const parentPane = panes().find(p => p.terminal === item.parent);
+        if (!parentPane) continue;
+        const space = spaces().find(s => s.tabs.some(tb => tb.id === parentPane.tab));
+        if (!space) continue;
+
+        if (focused()?.space !== space.id) {
+          run("space.select", { id: space.id });
+          await cx.sleep(150);
+        }
+
+        const tabPanes = panes().filter(p => p.tab === parentPane.tab);
+        if (tabPanes.length <= 1) {
+          run("tab.select", { id: parentPane.tab });
+          run("pane.focus", { pane: parentPane.pane });
+          await cx.sleep(80);
+          run("terminal.keep", { terminal: item.address, place: "right" });
+        } else if (tabPanes.length < 4) {
+          const rightPane = tabPanes.filter(p => p.pane !== parentPane.pane).at(-1) ?? parentPane;
+          run("tab.select", { id: parentPane.tab });
+          run("pane.focus", { pane: rightPane.pane });
+          await cx.sleep(80);
+          run("terminal.keep", { terminal: item.address, place: "down" });
+        } else {
+          // Overflow into worker tabs (max 4 panes each, 2x2 grid).
+          let ovId = this.overflowTabs[parentPane.tab];
+          let ovPanes = ovId ? panes().filter(p => p.tab === ovId) : [];
+          if (!ovId || ovPanes.length === 0 || ovPanes.length >= 4) {
+            run("terminal.keep", { terminal: item.address, place: "tab" });
+            await cx.sleep(450);
+            const landed = panes().find(p => p.terminal === item.address);
+            if (landed) this.overflowTabs[parentPane.tab] = landed.tab;
+            continue;
+          }
+          run("tab.select", { id: ovId });
+          if (ovPanes.length === 1) {
+            run("pane.focus", { pane: ovPanes[0].pane });
+            await cx.sleep(80);
+            run("terminal.keep", { terminal: item.address, place: "right" });
+          } else if (ovPanes.length === 2) {
+            run("pane.focus", { pane: ovPanes[0].pane });
+            await cx.sleep(80);
+            run("terminal.keep", { terminal: item.address, place: "down" });
+          } else {
+            run("pane.focus", { pane: ovPanes[1].pane });
+            await cx.sleep(80);
+            run("terminal.keep", { terminal: item.address, place: "down" });
+          }
+        }
+        await cx.sleep(450);
+      }
+      if (orig?.space) {
+        if (focused()?.space !== orig.space) { run("space.select", { id: orig.space }); await cx.sleep(100); }
+        if (orig.tab) run("tab.select", { id: orig.tab });
+        if (orig.pane) run("pane.focus", { pane: orig.pane });
+      }
+    } finally {
+      this.dockRunning = false;
+      cx.notify();
+    }
+  });
 }
 
 // The side panel is remembered per space: switching shows that space's choice
@@ -51,7 +150,8 @@ function syncPanel(space, panel, body, enabled) {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
-export function renderTabs() {
+export function renderTabs(cx) {
+    if (!checking() && cx) scanAutoDock.call(this, cx);
     const t = theme();
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
