@@ -177,7 +177,7 @@ export function renderDeck(v, cx, t) {
     const s = v.selected;
     if (!s) return empty("Select a conversation", "Preview messages and continue, split, or fork in one click.");
     const [, pName, pIcon, pTint] = providerInfo(s.provider);
-    const pane = v_flex().flex_1().min_w(0).min_h(0).bg(t.background);
+    const pane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden().bg(t.background);
     const head = v_flex().flex_none().px(14).pt(12).pb(10).gap(8).border_b_1().border_color(t.border)
       .child(h_flex().gap(8).items_center()
         .when(!wide, e => e.child(iconButton("back", "chevron-left", cx => { v.selected = null; cx.notify(); })))
@@ -194,7 +194,7 @@ export function renderDeck(v, cx, t) {
         .child(action("fork", "Fork", !!s.canFork, cx => v.launch("fork", cx)))
         .child(action("copy", "Copy ID", true, cx => { cx.write_to_clipboard(s.id); cx.notify(); })));
 
-    const msgs = v_flex().id("preview").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(8);
+    const msgs = v_flex().id("preview").size_full().overflow_y_scrollbar().p(12).gap(8);
     if (v.previewLoading) msgs.child(h_flex().gap(8).child(svg(icon("spinner")).size(13).text_color(t.muted).spin(900)).child(text("Loading conversation…", t.dim)));
     else if (v.previewError) msgs.child(text(v.previewError, t.ansi1, 11.5));
     else if (!v.preview?.messages?.length) msgs.child(text("No messages to preview.", t.dim));
@@ -208,14 +208,15 @@ export function renderDeck(v, cx, t) {
           .child(text(m.text, t.foreground, 12).line_height("18px"))));
     });
     if (v.preview?.truncated) msgs.child(text("Showing the latest messages only.", t.dim, 10.5));
-    return pane.child(head).child(msgs);
+    return pane.child(head).child(div().flex_1().min_h(0).relative().child(div().absolute().inset_0().child(msgs)));
   }
 
   function usageView() {
     const all = v.scope === "all";
     const sources = all ? [null, ...v.remotes].map(m => v.scans[m ?? ""]?.usage).filter(Boolean) : [scan?.usage].filter(Boolean);
     const u = all ? mergeUsage(sources) : sources[0];
-    const body = v_flex().id("usage").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10);
+    const body = v_flex().id("usage").size_full().overflow_y_scrollbar().p(12).gap(10);
+    const wrap = el => div().flex_1().min_h(0).relative().child(div().absolute().inset_0().child(el));
     const bar = h_flex().gap(6).flex_wrap().items_center().flex_none()
       .child(h_flex().p(2).gap(2).rounded(7).bg(t.chrome).border_1().border_color(t.border)
         .children([["7", "7d"], ["30", "30d"], ["all", "All"]].map(([d, l]) => pill("d-" + d, l, v.days === d, cx => v.set(cx, { days: d }), { h: 24 }))))
@@ -224,8 +225,8 @@ export function renderDeck(v, cx, t) {
         .child(pill("sc-cur", "Current", !all, cx => v.set(cx, { scope: "current" }), { h: 24 }))
         .child(pill("sc-all", "All Machines", all, cx => v.set(cx, { scope: "all" }), { h: 24, icon: "server" })));
     body.child(bar);
-    if (!u) return body.child(loading ? h_flex().p(20).gap(8).justify_center().child(svg(icon("spinner")).size(13).text_color(t.muted).spin(900)).child(text("Aggregating usage…", t.dim))
-      : empty("No usage yet", "Nothing recorded in this period."));
+    if (!u) return wrap(body.child(loading ? h_flex().p(20).gap(8).justify_center().child(svg(icon("spinner")).size(13).text_color(t.muted).spin(900)).child(text("Aggregating usage…", t.dim))
+      : empty("No usage yet", "Nothing recorded in this period.")));
     if (all) body.child(text(`Combined from ${sources.length} of ${v.remotes.length + 1} machines` + (loading ? " · loading…" : ""), t.dim, 11));
 
     const T = u.totals || {};
@@ -323,6 +324,6 @@ export function renderDeck(v, cx, t) {
     }
     body.child(daily);
     body.child(text("Costs are estimates from a per-model USD/1M table, not billing.", t.dim, 10.5));
-    return body;
+    return wrap(body);
   }
 }
