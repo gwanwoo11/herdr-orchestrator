@@ -1,11 +1,16 @@
-import { div, svg } from "gpui-kit";
+import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { closeOverlay } from "herdr";
 
-const PROVIDERS = [["agy", "Antigravity"], ["claude", "Claude"], ["codex", "Codex"]];
-const providerName = p => PROVIDERS.find(x => x[0] === p)?.[1] ?? p;
+const PROVIDERS = [
+  ["agy", "Antigravity", "icons/antigravity.svg", true],
+  ["claude", "Claude", "icons/claude.svg", true],
+  ["codex", "Codex", "icons/codex.svg", false],
+];
+const providerInfo = p => PROVIDERS.find(x => x[0] === p) ?? [p, p, null, true];
+const providerIcon = (path, tint, size, color) => (tint ? svg(path).size(size).flex_none().text_color(color) : image(path).size(size).flex_none());
 const icon = name => "mods/workspace-chrome/" + name + ".svg";
-const clean = (v, n = 300) => String(v ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f​-‏‪-‮⁦-⁩]/g, "").slice(0, n);
+const clean = (v, n = 300) => String(v ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, n);
 
 /** Sums several machines' `usage` blocks (numbers add; models by provider+model, days by date). */
 export function mergeUsage(list) {
@@ -44,132 +49,145 @@ const pct = (a, b) => (b > 0 ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
 
 export function renderDeck(v, cx, t) {
   const color = { agy: t.ansi4, claude: t.ansi3, codex: t.ansi2 };
-  const wide = v.width >= 720;
+  const wide = v.width >= 700;
   const text = (value, c = t.foreground, size = 12) => div().min_w(0).text_size(size).text_color(c).child(clean(value, 4000));
   const stop = (_e, cx) => cx.stop_propagation();
-  const pill = (id, label, on, action, opts = {}) => h_flex().id(id).h(opts.h ?? 24).px(9).gap(5).flex_none().items_center().rounded(6)
-    .text_size(11.5).bg(on ? t.selected : opts.outline ? t.surface : t.chrome).text_color(on ? t.foreground : t.muted)
-    .when(!!opts.outline, e => e.border_1().border_color(on ? t.accent : t.border))
-    .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_mouse_down("left", stop)
+
+  // Herdr-native monochrome pill (matches Changes/Files/Tabs styling)
+  const pill = (id, label, on, action, opts = {}) => h_flex().id(id).h(opts.h ?? 26).px(8).gap(5).flex_none().items_center().rounded(6)
+    .text_size(12).bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.muted)
+    .when(on, e => e.font_medium())
+    .hover(s => s.bg(on ? t.selected : t.hover).text_color(t.foreground)).cursor_pointer().on_mouse_down("left", stop)
     .on_click((_e, cx) => action(cx))
-    .when(!!opts.dot, e => e.child(div().size(7).rounded(4).bg(opts.dot)))
-    .when(!!opts.icon, e => e.child(svg(icon(opts.icon)).size(13).text_color(on ? t.accent : t.muted)))
+    .when(!!opts.svgPath, e => e.child(providerIcon(opts.svgPath, opts.tint !== false, 13, on ? t.foreground : t.muted)))
+    .when(!!opts.icon, e => e.child(svg(icon(opts.icon)).size(13).text_color(on ? t.foreground : t.muted)))
     .child(label);
-  const iconButton = (id, name, action, spin = false) => div().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(6)
-    .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_mouse_down("left", stop)
-    .on_click((_e, cx) => action(cx)).child(spin ? svg(icon("spinner")).size(14).text_color(t.accent).spin(900) : svg(icon(name)).size(14));
-  const action = (id, label, enabled, run, primary = false) => h_flex().id(id).h(30).px(12).gap(6).flex_none().items_center().justify_center().rounded(7)
+
+  const iconButton = (id, name, action, spin = false) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
+    .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_mouse_down("left", stop)
+    .on_click((_e, cx) => action(cx)).child(spin ? svg(icon("spinner")).size(13).text_color(t.muted).spin(900) : svg(icon(name)).size(13));
+
+  const action = (id, label, enabled, run, primary = false) => h_flex().id(id).h(30).px(12).gap(6).flex_none().items_center().justify_center().rounded(8)
     .text_size(12).font_medium()
-    .bg(!enabled ? t.raised : primary ? t.solid : t.surface).text_color(!enabled ? t.dim : primary ? t.solid_foreground : t.foreground)
+    .bg(!enabled ? t.raised : primary ? t.solid : t.background).text_color(!enabled ? t.dim : primary ? t.solid_foreground : t.foreground)
     .when(!primary, e => e.border_1().border_color(t.border))
     .when(enabled, e => e.cursor_pointer().hover(s => s.bg(primary ? t.accent : t.hover)).on_click((_e, cx) => run(cx)))
     .child(label);
-  const badge = (label, c = t.muted) => div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(c).flex_none().child(clean(label, 40));
+
+  const countBadge = (label) => div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).flex_none().child(clean(label, 40));
+  const tag = (label) => div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).flex_none().child(clean(label, 40));
   const empty = (title, body) => v_flex().flex_1().items_center().justify_center().gap(6).p(24)
-    .child(text(title, t.foreground, 13).font_semibold()).child(text(body, t.muted, 11.5));
+    .child(text(title, t.foreground, 13).font_medium()).child(text(body, t.dim, 12));
 
   const machine = v.machine(), mkey = machine ?? "", scan = v.scans[mkey];
   const loading = v.busy();
+  const sessions = scan?.sessions ?? [];
 
+  // Match Herdr's native Changes/Files panel card frame (rounded 10, bg background, 1px border)
   const root = v_flex().id("session-deck").track_focus(v.handle).on_key_down((e, cx) => v.key(e, cx))
     .on_size_change((size, cx) => { if (Math.abs(v.width - size.width) > 1) { v.width = size.width; cx.notify(); } })
-    .size_full().min_w(0).min_h(0).overflow_hidden().bg(t.chrome).text_color(t.foreground).text_size(12);
+    .size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+    .when(!v.overlay, e => e.rounded(10).border_1().border_color(t.border));
 
-  // Header: mode switch + refresh (+ close in an overlay)
-  root.child(h_flex().h(44).flex_none().px(12).gap(6).items_center().border_b_1().border_color(t.border)
-    .child(svg(icon("layers")).size(16).text_color(t.accent))
-    .child(text("Session Deck", t.foreground, 13.5).font_semibold().mr(6))
-    .child(h_flex().p(2).gap(2).rounded(8).bg(t.surface)
-      .child(pill("mode-sessions", "Sessions", v.mode === "sessions", cx => v.set(cx, { mode: "sessions" }), { icon: "clock" }))
-      .child(pill("mode-usage", "Usage", v.mode === "usage", cx => v.set(cx, { mode: "usage" }), { icon: "layers" })))
+  // Header: h(42) px(14), matches Changes panel header
+  root.child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b_1().border_color(t.border)
+    .child(div().font_semibold().child(v.mode === "usage" ? "Usage" : "Sessions"))
+    .when(v.mode === "sessions", e => e.child(countBadge(`${sessions.length}`)))
     .child(div().flex_1())
+    .child(h_flex().gap(2)
+      .child(pill("mode-sessions", "Sessions", v.mode === "sessions", cx => v.set(cx, { mode: "sessions" }), { h: 24 }))
+      .child(pill("mode-usage", "Usage", v.mode === "usage", cx => v.set(cx, { mode: "usage" }), { h: 24 })))
     .child(iconButton("refresh", "spinner", cx => v.reload(cx, true), loading))
     .when(!!v.overlay, e => e.child(iconButton("close", "x", () => closeOverlay(v.overlay)))));
 
-  // Machine selector
+  // Machine selector bar (subtle, monochrome, matching Herdr tabs)
   const auto = v.target === "auto";
-  const machines = h_flex().px(12).py(7).gap(4).flex_none().flex_wrap().items_center().border_b_1().border_color(t.border)
-    .child(pill("m-auto", auto ? "Auto · " + (machine ?? "Local") : "Auto", auto, cx => v.set(cx, { target: "auto" }), { icon: "monitor", outline: true }))
-    .child(pill("m-local", "Local", v.target === "", cx => v.set(cx, { target: "" }), { outline: true }))
-    .children(v.remotes.map((m, i) => pill("m-r" + i, m, v.target === m, cx => v.set(cx, { target: m }), { icon: "server", outline: true })));
-  root.child(machines);
+  root.child(h_flex().px(10).py(6).gap(4).flex_none().flex_wrap().items_center().border_b_1().border_color(t.border).bg(t.chrome)
+    .child(pill("m-auto", auto ? "Auto · " + (machine ?? "This computer") : "Auto", auto, cx => v.set(cx, { target: "auto" }), { h: 24, icon: "monitor" }))
+    .child(pill("m-local", "This computer", v.target === "", cx => v.set(cx, { target: "" }), { h: 24 }))
+    .children(v.remotes.map((m, i) => pill("m-r" + i, m, v.target === m, cx => v.set(cx, { target: m }), { h: 24, icon: "server" }))));
 
   const errs = Object.entries(v.errors).filter(([k, e]) => e && (v.mode === "usage" && v.scope === "all" ? true : k === mkey));
-  for (const [k, e] of errs) root.child(h_flex().px(12).py(7).gap(8).items_center().bg(t.surface).border_b_1().border_color(t.border)
-    .child(div().size(7).rounded(4).bg(t.blocked)).child(text((k || "Local") + ": " + e, t.blocked, 11).flex_1()));
-  if (scan?.warnings?.length) root.child(text(scan.warnings.slice(0, 3).join(" · "), t.dim, 10.5).px(12).py(5).border_b_1().border_color(t.border));
+  for (const [k, e] of errs) root.child(h_flex().px(14).py(7).gap(8).items_center().bg(t.surface).border_b_1().border_color(t.border)
+    .child(div().size(6).rounded(3).bg(t.ansi1)).child(text((k || "Local") + ": " + e, t.ansi1, 11.5).flex_1()));
+  if (scan?.warnings?.length) root.child(text(scan.warnings.slice(0, 3).join(" · "), t.dim, 11).px(14).py(5).border_b_1().border_color(t.border));
 
   if (v.mode === "usage") return root.child(usageView());
   return root.child(sessionsView());
 
   function sessionsView() {
-    const sessions = scan?.sessions ?? [];
     const list = v_flex().min_h(0).min_w(0).flex_1()
-      .child(v_flex().flex_none().px(12).pt(10).pb(8).gap(8)
-        .child(h_flex().id("search").h(32).px(10).gap(8).items_center().rounded(7).bg(t.surface).border_1().border_color(t.input)
+      .child(v_flex().flex_none().px(10).pt(10).pb(8).gap(6)
+        .child(h_flex().id("search").h(32).px(10).gap(8).items_center().rounded(8).bg(t.background).border_1().border_color(t.border)
           .on_click(() => v.search.focus())
-          .child(svg(icon("search")).size(13).text_color(t.muted))
+          .child(svg(icon("search")).size(13).text_color(t.dim))
           .child(Input.new(v.search).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
-        .child(h_flex().gap(3).flex_wrap()
-          .child(pill("p-all", "All", v.provider === "all", cx => v.set(cx, { provider: "all" })))
-          .children(PROVIDERS.map(([p, n]) => pill("p-" + p, n, v.provider === p, cx => v.set(cx, { provider: p }), { dot: color[p] })))));
+        .child(h_flex().gap(2).flex_wrap()
+          .child(pill("p-all", "All", v.provider === "all", cx => v.set(cx, { provider: "all" }), { h: 24 }))
+          .children(PROVIDERS.map(([p, n, svgPath, tint]) => pill("p-" + p, n, v.provider === p, cx => v.set(cx, { provider: p }), { h: 24, svgPath, tint })))));
+
     const body = v_flex().id("session-list").flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(6).gap(2);
-    if (!scan && loading) body.child(h_flex().p(20).gap(8).justify_center().child(svg(icon("spinner")).size(14).text_color(t.accent).spin(900))
-      .child(text("Scanning " + (machine ?? "this computer") + "…", t.muted)));
+    if (!scan && loading) body.child(h_flex().p(20).gap(8).justify_center().child(svg(icon("spinner")).size(13).text_color(t.muted).spin(900))
+      .child(text("Scanning " + (machine ?? "this computer") + "…", t.dim)));
     else if (!sessions.length) body.child(empty("No conversations", v.query ? "Nothing matches this search." : "No sessions found on " + (machine ?? "this computer") + "."));
+
     sessions.forEach((s, i) => {
       const on = v.selected?.id === s.id && v.selected?.provider === s.provider;
-      body.child(v_flex().id("s-" + i).flex_none().px(9).py(7).gap(4).rounded(7).bg(on ? t.selected : t.chrome).cursor_pointer()
+      const [, pName, pIcon, pTint] = providerInfo(s.provider);
+      body.child(v_flex().id("s-" + i).flex_none().px(9).py(7).gap(3).rounded(7).bg(on ? t.selected : t.background).cursor_pointer()
         .hover(e => e.bg(on ? t.selected : t.hover)).on_click((_e, cx) => v.choose(s, cx))
         .child(h_flex().gap(7).items_center()
-          .child(div().w(3).h(14).rounded(2).flex_none().bg(color[s.provider] ?? t.muted))
+          .when(!!pIcon, e => e.child(providerIcon(pIcon, pTint, 13, on ? t.foreground : t.muted)))
           .child(text(s.title || s.id, t.foreground, 12.5).font_medium().truncate().flex_1())
-          .child(text(ago(s.updatedAt), t.dim, 10.5).flex_none()))
-        .child(h_flex().pl(10).gap(5).items_center().min_w(0)
-          .child(text(providerName(s.provider), color[s.provider] ?? t.muted, 10.5).flex_none())
-          .child(text("·", t.dim, 10)).child(text(s.project || "—", t.muted, 10.5).truncate())
+          .child(text(ago(s.updatedAt), t.dim, 11).flex_none()))
+        .child(h_flex().pl(20).gap(5).items_center().min_w(0)
+          .child(text(pName, t.muted, 11).flex_none())
+          .child(text("·", t.dim, 10)).child(text(s.project || "—", t.dim, 11).truncate())
           .child(div().flex_1())
-          .when(!!s.model, e => e.child(badge(s.model)))
+          .when(!!s.model, e => e.child(tag(s.model)))
           .when(!!s.tokens?.total, e => e.child(text(fmtTokens(s.tokens.total), t.dim, 10.5).flex_none()))));
     });
-    list.child(body).child(h_flex().h(26).flex_none().px(12).items_center().border_t_1().border_color(t.border)
+
+    list.child(body).child(h_flex().h(26).flex_none().px(12).items_center().border_t_1().border_color(t.border).bg(t.chrome)
       .child(text(`${sessions.length} sessions` + (scan ? ` · ${scan.hostname ?? ""} · ${scan.scanMs ?? "?"}ms` : ""), t.dim, 10.5)));
 
     if (wide) return h_flex().flex_1().min_h(0)
-      .child(v_flex().w(360).flex_none().h_full().border_r_1().border_color(t.border).child(list))
+      .child(v_flex().w(340).flex_none().h_full().border_r_1().border_color(t.border).child(list))
       .child(detail());
     return v.selected ? detail() : list;
   }
 
   function detail() {
     const s = v.selected;
-    if (!s) return empty("Pick a conversation", "Preview it, then continue, split or fork it in one click.");
-    const pane = v_flex().flex_1().min_w(0).min_h(0).bg(t.surface);
+    if (!s) return empty("Select a conversation", "Preview messages and continue, split, or fork in one click.");
+    const [, pName, pIcon, pTint] = providerInfo(s.provider);
+    const pane = v_flex().flex_1().min_w(0).min_h(0).bg(t.background);
     const head = v_flex().flex_none().px(14).pt(12).pb(10).gap(8).border_b_1().border_color(t.border)
       .child(h_flex().gap(8).items_center()
         .when(!wide, e => e.child(iconButton("back", "chevron-left", cx => { v.selected = null; cx.notify(); })))
-        .child(text(s.title || s.id, t.foreground, 14).font_semibold().flex_1()))
+        .when(!!pIcon, e => e.child(providerIcon(pIcon, pTint, 15, t.muted)))
+        .child(text(s.title || s.id, t.foreground, 13.5).font_semibold().flex_1()))
       .child(h_flex().gap(5).flex_wrap().items_center()
-        .child(badge(providerName(s.provider), color[s.provider])).when(!!s.model, e => e.child(badge(s.model)))
-        .child(badge((v.selectedMachine ?? "Local")))
-        .child(badge(fmtTokens(s.tokens?.total) + " tok")).child(badge(fmtCost(s.costUsd) + " est.")))
+        .child(tag(pName)).when(!!s.model, e => e.child(tag(s.model)))
+        .child(tag(v.selectedMachine ?? "This computer"))
+        .child(tag(fmtTokens(s.tokens?.total) + " tok")).child(tag(fmtCost(s.costUsd) + " est.")))
       .child(text(s.cwd || "(no folder)", t.muted, 11).truncate())
-      .child(text("ID " + s.id, t.dim, 10.5).truncate())
-      .child(h_flex().gap(6).flex_wrap()
+      .child(h_flex().gap(6).flex_wrap().pt(2)
         .child(action("continue", "Continue", s.canResume !== false, cx => v.launch("continue", cx), true))
         .child(action("split", "Split", s.canResume !== false && v.canSplit(), cx => v.launch("split", cx)))
         .child(action("fork", "Fork", !!s.canFork, cx => v.launch("fork", cx)))
         .child(action("copy", "Copy ID", true, cx => { cx.write_to_clipboard(s.id); cx.notify(); })));
+
     const msgs = v_flex().id("preview").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(8);
-    if (v.previewLoading) msgs.child(h_flex().gap(8).child(svg(icon("spinner")).size(13).text_color(t.accent).spin(900)).child(text("Loading conversation…", t.muted)));
-    else if (v.previewError) msgs.child(text(v.previewError, t.blocked, 11.5));
-    else if (!v.preview?.messages?.length) msgs.child(text("No messages to preview.", t.muted));
+    if (v.previewLoading) msgs.child(h_flex().gap(8).child(svg(icon("spinner")).size(13).text_color(t.muted).spin(900)).child(text("Loading conversation…", t.dim)));
+    else if (v.previewError) msgs.child(text(v.previewError, t.ansi1, 11.5));
+    else if (!v.preview?.messages?.length) msgs.child(text("No messages to preview.", t.dim));
     (v.preview?.messages ?? []).forEach((m, i) => {
       const user = m.role === "user";
       msgs.child(h_flex().id("msg-" + i).flex_none().when(user, e => e.justify_end())
-        .child(v_flex().max_w("88%").min_w(0).px(11).py(8).gap(4).rounded(9)
-          .bg(user ? t.raised : t.chrome).border_1().border_color(user ? t.raised : t.border)
-          .child(h_flex().gap(6).child(text(user ? "You" : "Assistant", user ? t.accent : t.muted, 10.5).font_medium())
+        .child(v_flex().max_w("88%").min_w(0).px(11).py(8).gap(4).rounded(8)
+          .bg(user ? t.raised : t.chrome).border_1().border_color(t.border)
+          .child(h_flex().gap(6).child(text(user ? "You" : pName, user ? t.foreground : t.muted, 10.5).font_medium())
             .when(!!m.ts, e => e.child(text(ago(m.ts), t.dim, 10))))
           .child(text(m.text, t.foreground, 12).line_height("18px"))));
     });
@@ -181,37 +199,39 @@ export function renderDeck(v, cx, t) {
     const all = v.scope === "all";
     const sources = all ? [null, ...v.remotes].map(m => v.scans[m ?? ""]?.usage).filter(Boolean) : [scan?.usage].filter(Boolean);
     const u = all ? mergeUsage(sources) : sources[0];
-    const body = v_flex().id("usage").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(12);
-    const bar = h_flex().gap(4).flex_wrap().items_center().flex_none()
-      .child(h_flex().p(2).gap(2).rounded(8).bg(t.surface)
-        .children([["7", "7d"], ["30", "30d"], ["all", "All"]].map(([d, l]) => pill("d-" + d, l, v.days === d, cx => v.set(cx, { days: d })))))
+    const body = v_flex().id("usage").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10);
+    const bar = h_flex().gap(6).flex_wrap().items_center().flex_none()
+      .child(h_flex().p(2).gap(2).rounded(7).bg(t.chrome).border_1().border_color(t.border)
+        .children([["7", "7d"], ["30", "30d"], ["all", "All"]].map(([d, l]) => pill("d-" + d, l, v.days === d, cx => v.set(cx, { days: d }), { h: 24 }))))
       .child(div().flex_1())
-      .child(h_flex().p(2).gap(2).rounded(8).bg(t.surface)
-        .child(pill("sc-cur", "Current", !all, cx => v.set(cx, { scope: "current" })))
-        .child(pill("sc-all", "All Machines", all, cx => v.set(cx, { scope: "all" }), { icon: "server" })));
+      .child(h_flex().p(2).gap(2).rounded(7).bg(t.chrome).border_1().border_color(t.border)
+        .child(pill("sc-cur", "Current", !all, cx => v.set(cx, { scope: "current" }), { h: 24 }))
+        .child(pill("sc-all", "All Machines", all, cx => v.set(cx, { scope: "all" }), { h: 24, icon: "server" })));
     body.child(bar);
-    if (!u) return body.child(loading ? h_flex().p(20).gap(8).justify_center().child(svg(icon("spinner")).size(14).text_color(t.accent).spin(900)).child(text("Aggregating usage…", t.muted))
+    if (!u) return body.child(loading ? h_flex().p(20).gap(8).justify_center().child(svg(icon("spinner")).size(13).text_color(t.muted).spin(900)).child(text("Aggregating usage…", t.dim))
       : empty("No usage yet", "Nothing recorded in this period."));
-    if (all) body.child(text(`Combined from ${sources.length} of ${v.remotes.length + 1} machines` + (loading ? " · loading…" : ""), t.dim, 10.5));
+    if (all) body.child(text(`Combined from ${sources.length} of ${v.remotes.length + 1} machines` + (loading ? " · loading…" : ""), t.dim, 11));
 
     const T = u.totals || {};
     const cacheRatio = pct(T.cacheRead || 0, (T.cacheRead || 0) + (T.input || 0));
-    const card = (label, value, sub) => v_flex().flex_1().min_w(130).p(12).gap(4).rounded(9).bg(t.surface).border_1().border_color(t.border)
-      .child(text(label, t.muted, 10.5)).child(text(value, t.foreground, 19).font_semibold()).child(text(sub, t.dim, 10.5));
+    const card = (label, value, sub) => v_flex().flex_1().min_w(130).p(12).gap(3).rounded(8).bg(t.chrome).border_1().border_color(t.border)
+      .child(text(label, t.muted, 11)).child(text(value, t.foreground, 18).font_semibold()).child(text(sub, t.dim, 10.5));
     body.child(h_flex().gap(8).flex_wrap()
       .child(card("Total Tokens", fmtTokens(T.total), `${fmtTokens(T.input)} in · ${fmtTokens(T.output)} out`))
       .child(card("Est. Cost", fmtCost(T.costUsd), "API-equivalent est."))
       .child(card("Sessions", String(T.sessions || 0), v.days === "all" ? "all time" : `last ${v.days} days`))
-      .child(card("Cache Hit", cacheRatio.toFixed(0) + "%", `${fmtTokens(T.cacheRead)} cached reads`)));
+      .child(card("Cache Hit", cacheRatio.toFixed(0) + "%", `${fmtTokens(T.cacheRead)} cached`)));
 
-    const section = title => v_flex().gap(8).p(12).rounded(9).bg(t.surface).border_1().border_color(t.border).child(text(title, t.foreground, 12.5).font_semibold());
+    const section = title => v_flex().gap(8).p(12).rounded(8).bg(t.chrome).border_1().border_color(t.border).child(text(title, t.foreground, 12.5).font_semibold());
     const meter = (share, c) => div().h(6).w_full().rounded(3).bg(t.raised).child(div().h_full().w(`${share}%`).rounded(3).bg(c));
 
     const byP = section("By Provider"), pTotal = PROVIDERS.reduce((a, [p]) => a + (u.byProvider?.[p]?.total || 0), 0);
-    for (const [p, n] of PROVIDERS) {
+    for (const [p, n, pIcon, pTint] of PROVIDERS) {
       const x = u.byProvider?.[p] || {};
       byP.child(v_flex().gap(4)
-        .child(h_flex().gap(6).items_center().child(div().size(8).rounded(4).bg(color[p])).child(text(n, t.foreground, 12).font_medium().flex_1())
+        .child(h_flex().gap(6).items_center()
+          .child(providerIcon(pIcon, pTint, 13, t.muted))
+          .child(text(n, t.foreground, 12).font_medium().flex_1())
           .child(text(`${fmtTokens(x.total)} · ${fmtCost(x.costUsd)} · ${x.sessions || 0} sess`, t.muted, 11)))
         .child(meter(pct(x.total || 0, pTotal), color[p])));
     }
@@ -219,22 +239,25 @@ export function renderDeck(v, cx, t) {
 
     const models = [...(u.byModel || [])].sort((a, b) => (b.total || 0) - (a.total || 0)).slice(0, 12);
     const byM = section("By Model"), mMax = models[0]?.total || 0;
-    if (!models.length) byM.child(text("No model data.", t.muted, 11));
-    for (const m of models) byM.child(v_flex().gap(3)
-      .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(color[m.provider] ?? t.muted))
-        .child(text(m.model || "unknown", t.foreground, 11.5).truncate().flex_1())
-        .child(text(`${fmtTokens(m.total)} · ${fmtCost(m.costUsd)}`, t.muted, 10.5).flex_none()))
-      .child(meter(pct(m.total || 0, mMax), color[m.provider] ?? t.accent)));
+    if (!models.length) byM.child(text("No model data.", t.dim, 11));
+    for (const m of models) {
+      const [, , pIcon, pTint] = providerInfo(m.provider);
+      byM.child(v_flex().gap(3)
+        .child(h_flex().gap(6).items_center()
+          .when(!!pIcon, e => e.child(providerIcon(pIcon, pTint, 12, t.muted)))
+          .child(text(m.model || "unknown", t.foreground, 11.5).truncate().flex_1())
+          .child(text(`${fmtTokens(m.total)} · ${fmtCost(m.costUsd)}`, t.muted, 10.5).flex_none()))
+        .child(meter(pct(m.total || 0, mMax), color[m.provider] ?? t.muted)));
+    }
     body.child(byM);
 
-    // Daily Activity: last 14 calendar days (UTC, as the engine keys days), stacked by provider.
     const byDay = new Map((u.byDay || []).map(d => [d.day, d]));
     const days = Array.from({ length: 14 }, (_, i) => new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10)).map(d => byDay.get(d) || { day: d });
     const dMax = Math.max(0, ...days.map(d => d.total || 0));
     const daily = section("Daily Activity · 14 days")
       .child(h_flex().gap(10).children(PROVIDERS.map(([p, n]) => h_flex().gap(4).items_center().child(div().size(7).rounded(4).bg(color[p])).child(text(n, t.muted, 10.5)))));
     for (const d of days) {
-      const total = d.total || 0, stack = h_flex().h(10).w(`${pct(total, dMax)}%`).rounded(3).overflow_hidden();
+      const total = d.total || 0, stack = h_flex().h(8).w(`${pct(total, dMax)}%`).rounded(3).overflow_hidden();
       for (const [p] of PROVIDERS) if (d[p]) stack.child(div().h_full().w(`${pct(d[p], total)}%`).bg(color[p]));
       daily.child(h_flex().gap(8).items_center()
         .child(text(d.day.slice(5), t.dim, 10.5).w(38).flex_none())

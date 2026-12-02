@@ -32,7 +32,7 @@ if [ -z "$N" ]; then for c in /usr/local/bin/node /opt/homebrew/bin/node "$HOME/
 exec "$N" --no-warnings "$D/engine.mjs" "$@"`;
 
 async function upload(machine, text, h) {
-  const data = base64(text), CHUNK = 96000; // stays under Linux's 128 KiB per-argument limit
+  const data = base64(text), CHUNK = 16000; // stays well under Windows CreateProcessW 32 KiB argv limit
   for (let i = 0; i < data.length || i === 0; i += CHUNK) {
     const step = (i === 0 ? 'mkdir -p "$D" && : > "$D/engine.tmp" && ' : "") + 'printf %s "$1" | base64 -d >> "$D/engine.tmp"';
     const r = await exec("sh", ["-c", DIR + step, "sh", data.slice(i, i + CHUNK)], { on: machine, timeout: 30000 });
