@@ -83,27 +83,38 @@ function drainAutoDock(cx) {
           await cx.sleep(80);
           run("terminal.keep", { terminal: item.address, place: "down" });
         } else {
-          // Overflow into worker tabs (max 4 panes each, 2x2 grid).
-          let ovId = this.overflowTabs[parentPane.tab];
-          let ovPanes = ovId ? panes().filter(p => p.tab === ovId) : [];
-          if (!ovId || ovPanes.length === 0 || ovPanes.length >= 4) {
+          // Overflow into worker tabs: exact 2x2 grid (NW, NE, SW under NW, SE under NE), max 4 panes per tab.
+          const list = this.overflowTabs[parentPane.tab] ??= [];
+          let ov = list.at(-1);
+          let ovPanes = ov ? panes().filter(p => p.tab === ov.tab) : [];
+          if (!ov || ovPanes.length === 0 || ovPanes.length >= 4) {
             run("terminal.keep", { terminal: item.address, place: "tab" });
             await cx.sleep(450);
             const landed = panes().find(p => p.terminal === item.address);
-            if (landed) this.overflowTabs[parentPane.tab] = landed.tab;
+            if (landed) {
+              ov = { tab: landed.tab, nw: landed.pane, ne: null };
+              list.push(ov);
+              run("tab.rename", { id: landed.tab, name: `Workers ${list.length + 1}` });
+            }
             continue;
           }
-          run("tab.select", { id: ovId });
+          run("tab.select", { id: ov.tab });
           if (ovPanes.length === 1) {
-            run("pane.focus", { pane: ovPanes[0].pane });
+            run("pane.focus", { pane: ov.nw });
             await cx.sleep(80);
             run("terminal.keep", { terminal: item.address, place: "right" });
+            await cx.sleep(450);
+            const landed = panes().find(p => p.terminal === item.address);
+            if (landed) ov.ne = landed.pane;
+            continue;
           } else if (ovPanes.length === 2) {
-            run("pane.focus", { pane: ovPanes[0].pane });
+            const target = ovPanes.find(p => p.pane === ov.nw) ?? ovPanes[0];
+            run("pane.focus", { pane: target.pane });
             await cx.sleep(80);
             run("terminal.keep", { terminal: item.address, place: "down" });
           } else {
-            run("pane.focus", { pane: ovPanes[1].pane });
+            const target = ovPanes.find(p => p.pane === ov.ne) ?? ovPanes.at(-1);
+            run("pane.focus", { pane: target.pane });
             await cx.sleep(80);
             run("terminal.keep", { terminal: item.address, place: "down" });
           }
