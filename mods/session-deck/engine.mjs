@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -80,6 +81,16 @@ function cleanPrompt(text) {
 }
 function titleOf(text) {
   return text.trim().split(/\r?\n/, 1)[0].trim().slice(0, 200);
+}
+function snippetOf(text) {
+  return String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/<\/?(?:hc|pasted_content|USER_REQUEST|ADDITIONAL_METADATA)\b[^>]*>/gi, ' ')
+    .replace(/[#>*_`]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
 }
 
 // Split bytes before UTF-8 decoding. A single large tool result can cross
@@ -175,8 +186,8 @@ async function readRows(file, size, provider, callback, preview = false) {
 }
 
 function newRecord(provider, file, id) {
-  return { id, provider, title: '', cwd: '', model: '', createdAt: '', updatedAt: '', turns: 0,
-    path: file, canResume: true, canFork: provider !== 'agy', buckets: new Map() };
+  return { id, provider, title: '', snippet: '', cwd: '', model: '', createdAt: '', updatedAt: '', turns: 0,
+    path: file, canResume: true, canFork: provider !== 'agy', rateLimits: null, buckets: new Map() };
 }
 function timeRange(record, time) {
   const ts = iso(time);
@@ -204,9 +215,15 @@ async function parseAgy(file, stat, id) {
     const ts = timeRange(r, e.created_at);
     if (e.type === 'USER_INPUT') {
       r.turns++;
-      r.title ||= titleOf(cleanPrompt(messageText(e.content)));
+      const prompt = cleanPrompt(messageText(e.content));
+      if (prompt) {
+        r.title ||= titleOf(prompt);
+        r.snippet ||= snippetOf(prompt);
+      }
     } else if (e.type === 'PLANNER_RESPONSE') {
       r.model = e.model || r.model;
+      const reply = snippetOf(messageText(e.content));
+      if (reply && (!r.snippet || r.snippet === r.title)) r.snippet = reply;
       addBucket(r.buckets, (ts || iso(stat.mtimeMs)).slice(0, 10), r.model || 'unknown', tokens('agy', e));
     }
   });
@@ -229,9 +246,15 @@ async function parseClaude(file, stat, id) {
     const m = e.message;
     if (e.type === 'user') {
       const prompt = !e.isMeta && cleanPrompt(messageText(m?.content));
-      if (prompt) { r.turns++; r.title ||= titleOf(prompt); }
+      if (prompt) {
+        r.turns++;
+        r.title ||= titleOf(prompt);
+        r.snippet ||= snippetOf(prompt);
+      }
       return;
     }
+    const reply = snippetOf(messageText(m?.content));
+    if (reply && (!r.snippet || r.snippet === r.title)) r.snippet = reply;
     if (!m?.usage || m.model === '<synthetic>') return;
     r.model = m.model || r.model;
     // A request id is a fallback for old records without a message id.
@@ -294,20 +317,41 @@ async function parseCodex(file, stat, id) {
     } else if (e.type === 'turn_context') {
       r.model = p.model || r.model;
       r.cwd ||= p.cwd || '';
-    } else if (e.type === 'event_msg' && p.type === 'token_count' && p.info?.total_token_usage) {
-      const cumulative = tokens('codex', p.info.total_token_usage);
-      const delta = emptyTokens();
-      for (const k of fields) delta[k] = cumulative[k] - prev[k];
-      if (delta.total < 0) {
-        // A restarted counter supersedes the earlier snapshot for this file.
-        r.buckets.clear();
-        Object.assign(delta, cumulative);
+    } else if (e.type === 'event_msg' && p.type === 'token_count') {
+      if (p.rate_limits && (p.rate_limits.primary || p.rate_limits.secondary)) {
+        const rts = ts || iso(stat.mtimeMs);
+        if (!r.rateLimits || rts >= r.rateLimits.at) {
+          r.rateLimits = {
+            at: rts,
+            limitId: p.rate_limits.limit_id || 'codex',
+            primary: p.rate_limits.primary || null,
+            secondary: p.rate_limits.secondary || null,
+            credits: p.rate_limits.credits || null,
+          };
+        }
       }
-      if (fields.some(k => delta[k])) addBucket(r.buckets, (ts || iso(stat.mtimeMs)).slice(0, 10), r.model || 'unknown', delta);
-      prev = cumulative;
+      if (p.info?.total_token_usage) {
+        const cumulative = tokens('codex', p.info.total_token_usage);
+        const delta = emptyTokens();
+        for (const k of fields) delta[k] = cumulative[k] - prev[k];
+        if (delta.total < 0) {
+          // A restarted counter supersedes the earlier snapshot for this file.
+          r.buckets.clear();
+          Object.assign(delta, cumulative);
+        }
+        if (fields.some(k => delta[k])) addBucket(r.buckets, (ts || iso(stat.mtimeMs)).slice(0, 10), r.model || 'unknown', delta);
+        prev = cumulative;
+      }
     } else {
       const msg = uniqueCodexMessage(last, e);
-      if (msg?.role === 'user') { r.turns++; r.title ||= titleOf(msg.text); }
+      if (msg?.role === 'user') {
+        r.turns++;
+        r.title ||= titleOf(msg.text);
+        r.snippet ||= snippetOf(msg.text);
+      } else if (msg?.role === 'assistant') {
+        const reply = snippetOf(msg.text);
+        if (reply && (!r.snippet || r.snippet === r.title)) r.snippet = reply;
+      }
     }
   });
   r.createdAt = metaTime || r.createdAt;
@@ -351,7 +395,7 @@ async function agyIndex(home, warnings) {
       db = new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
     }
     const columns = db.prepare('PRAGMA table_info(conversation_summaries)').all().map(c => c.name);
-    const select = ['conversation_id','parent_conversation_id','title','workspace_uris','last_modified_time','created_at']
+    const select = ['conversation_id','parent_conversation_id','title','preview','workspace_uris','last_modified_time','created_at']
       .filter(c => columns.includes(c)).join(',');
     for (const row of db.prepare('SELECT ' + select + ' FROM conversation_summaries').all()) rows.set(row.conversation_id, row);
   } catch (e) { warnings.push(`Antigravity metadata unavailable; using transcripts (${e.code || e.message}).`); }
@@ -395,7 +439,7 @@ function discover(roots, agyRows, warnings) {
 function readCache(file) {
   try {
     const cache = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (cache.version === 1 && cache.files && typeof cache.files === 'object') return cache.files;
+    if (cache.version === 2 && cache.files && typeof cache.files === 'object') return cache.files;
   } catch { /* missing, interrupted or obsolete cache */ }
   return {};
 }
@@ -403,7 +447,7 @@ function saveCache(file, files, warnings) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, files }), { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(tmp, JSON.stringify({ version: 2, files }), { mode: 0o600, flag: 'wx' });
     fs.renameSync(tmp, file);
   } catch (e) { warnings.push(`Cache could not be saved: ${e.message}`); }
   finally { try { fs.unlinkSync(tmp); } catch { /* renamed or never created */ } }
@@ -425,7 +469,7 @@ async function loadRecords(warnings) {
     claude: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
     codex: process.env.CODEX_HOME || path.join(os.homedir(), '.codex') };
   const cacheDir = process.env.SESSION_DECK_CACHE_DIR || path.join(os.tmpdir(), 'herdr-session-deck' + (process.getuid ? '-' + process.getuid() : ''));
-  const cacheFile = path.join(cacheDir, 'cache-v1.json');
+  const cacheFile = path.join(cacheDir, 'cache-v2.json');
   const old = readCache(cacheFile), fresh = Object.create(null);
   const index = await agyIndex(roots.agy, warnings), titles = await codexTitles(roots.codex, warnings);
   const parsers = { agy: parseAgy, claude: parseClaude, codex: parseCodex };
@@ -453,11 +497,13 @@ async function loadRecords(warnings) {
       r = { ...r };
       if (metadata) {
         r.title = metadata.title || r.title;
+        if (metadata.preview && (!r.snippet || r.snippet === r.title)) r.snippet = snippetOf(metadata.preview);
         r.cwd = workspace(metadata.workspace_uris) || r.cwd;
         const modified = iso(metadata.last_modified_time);
         if (modified > r.updatedAt) r.updatedAt = modified;
       } else if (provider === 'codex') r.title = titles.get(r.id) || r.title;
       r.title = titleOf(r.title) || r.id;
+      if (r.snippet === r.title) r.snippet = '';
       r.project = r.cwd.split(/[\\/]/).filter(Boolean).at(-1) || '';
       const key = provider + '\t' + r.id;
       const existing = records.get(key);
@@ -471,14 +517,24 @@ async function loadRecords(warnings) {
 
 function aggregate(records, days, now) {
   // Calendar-day buckets are UTC, including the current partial day.
-  const cutoff = days === 'all' ? '' : iso(Date.parse(now.slice(0, 10)) - (Number(days) - 1) * 86400000).slice(0, 10);
+  const todayDay = now.slice(0, 10);
+  const cutoff = days === 'all' ? '' : iso(Date.parse(todayDay) - (Number(days) - 1) * 86400000).slice(0, 10);
+  const cutoff7d = iso(Date.parse(todayDay) - 6 * 86400000).slice(0, 10);
   const totals = emptyStats(), byProvider = Object.fromEntries(providers.map(p => [p, emptyStats()]));
+  const rolling = {
+    last7d: Object.fromEntries(providers.map(p => [p, { total: 0, costUsd: 0 }])),
+    today: Object.fromEntries(providers.map(p => [p, { total: 0, costUsd: 0 }])),
+  };
+  let latestCodexLimit = null;
   const byDay = new Map(), byModel = new Map(), seenClaude = new Set();
   // Claude forked histories may retain their parent's message IDs. Give the
   // original (oldest) transcript credit exactly once across the usage cards.
   records.sort((a,b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   for (const r of records) {
     const { provider } = r;
+    if (provider === 'codex' && r.rateLimits && (!latestCodexLimit || r.rateLimits.at >= latestCodexLimit.at)) {
+      latestCodexLimit = r.rateLimits;
+    }
     const seenModels = new Set();
     function countModel(model) {
       const key = provider + '\t' + model;
@@ -488,8 +544,16 @@ function aggregate(records, days, now) {
       return row;
     }
     function credit(day, model, t) {
-      if (day < cutoff) return;
       const price = estimatedCost(provider, model, t);
+      if (day >= cutoff7d) {
+        rolling.last7d[provider].total += t.total;
+        rolling.last7d[provider].costUsd += price;
+      }
+      if (day === todayDay) {
+        rolling.today[provider].total += t.total;
+        rolling.today[provider].costUsd += price;
+      }
+      if (day < cutoff) return;
       for (const row of [totals, byProvider[provider], countModel(model)]) {
         add(row, t); row.costUsd += price;
       }
@@ -516,13 +580,15 @@ function aggregate(records, days, now) {
     r.costUsd = cost;
     delete r.buckets;
     delete r.messages;
+    delete r.rateLimits;
     if (seenModels.size || r.updatedAt.slice(0, 10) >= cutoff) {
       if (!seenModels.size) countModel(r.model);
       totals.sessions++;
       byProvider[provider].sessions++;
     }
   }
-  return { days, totals, byProvider, byModel: [...byModel.values()].sort((a,b) => b.total - a.total),
+  return { days, totals, byProvider, rolling, rateLimits: { codex: latestCodexLimit },
+    byModel: [...byModel.values()].sort((a,b) => b.total - a.total),
     byDay: [...byDay.values()].sort((a,b) => a.day.localeCompare(b.day)) };
 }
 
@@ -531,8 +597,9 @@ async function scan({ days, limit, provider, query }) {
   const records = await loadRecords(warnings);
   const generatedAt = new Date().toISOString(), usage = aggregate(records, days, generatedAt);
   const needle = query.toLowerCase();
-  const sessions = records.filter(r => (provider === 'all' || r.provider === provider) &&
-    (!needle || [r.title, r.cwd, r.project, r.id, r.model].some(s => s.toLowerCase().includes(needle))))
+  const sessions = records.filter(r => !(r.turns === 0 && !r.snippet && r.title === r.id && !r.tokens?.total) &&
+    (provider === 'all' || r.provider === provider) &&
+    (!needle || [r.title, r.snippet, r.cwd, r.project, r.id, r.model].some(s => (s || '').toLowerCase().includes(needle))))
     .sort((a,b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).slice(0, limit);
   return { ok: true, generatedAt, hostname: os.hostname(), platform: process.platform,
     scanMs: Math.round(performance.now() - start), sessions, usage, warnings };
@@ -567,6 +634,123 @@ async function preview({ provider, path: file, limit }) {
   return { ok: true, provider, messages, truncated };
 }
 
+function runCli(candidates, args, timeoutMs = 15000) {
+  return new Promise(resolve => {
+    const env = { ...process.env };
+    const extra = [path.join(os.homedir(), '.local', 'bin'), path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin')];
+    env.PATH = [...extra, env.PATH || ''].filter(Boolean).join(path.delimiter);
+    let idx = 0;
+    const tryNext = () => {
+      if (idx >= candidates.length) return resolve({ ok: false, error: 'CLI not found' });
+      const bin = candidates[idx++];
+      let out = '', err = '', done = false;
+      let child;
+      try {
+        child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env, windowsHide: true });
+      } catch (e) {
+        return tryNext();
+      }
+      const timer = setTimeout(() => {
+        if (!done) { done = true; try { child.kill(); } catch {} resolve({ ok: false, error: 'Timed out' }); }
+      }, timeoutMs);
+      child.stdout.on('data', d => { out += d.toString('utf8'); });
+      child.stderr.on('data', d => { err += d.toString('utf8'); });
+      child.on('error', e => {
+        clearTimeout(timer);
+        if (done) return;
+        if (e.code === 'ENOENT') return tryNext();
+        done = true; resolve({ ok: false, error: e.message });
+      });
+      child.on('close', code => {
+        clearTimeout(timer);
+        if (done) return;
+        done = true;
+        resolve({ ok: code === 0, code, stdout: out, stderr: err, error: code === 0 ? '' : (err || out || `exit ${code}`).trim().slice(0, 200) });
+      });
+    };
+    tryNext();
+  });
+}
+
+function parseAgyQuota(stdout) {
+  const windows = [];
+  for (const raw of stdout.split(/\r?\n/)) {
+    const parts = raw.split('\t').map(s => s.trim());
+    if (parts.length < 3) continue;
+    const m = parts[2].match(/^(\d+(?:\.\d+)?)%$/);
+    if (!m) continue;
+    const rem = Math.max(0, Math.min(100, Number(m[1])));
+    const group = parts[0].replace(/\s+models$/i, '');
+    const kind = /five\s*hour/i.test(parts[1]) ? '5h' : /week/i.test(parts[1]) ? 'Weekly' : parts[1].replace(/\s*Limit\s*Remaining/i, '');
+    const resetIso = parts[3] && !parts[3].startsWith('1970-01-01') ? iso(parts[3]) : '';
+    windows.push({ label: `${group} · ${kind}`, remainingPct: rem, usedPct: Math.round((100 - rem) * 10) / 10, resetsAt: resetIso, resetText: '' });
+  }
+  return windows;
+}
+
+function parseClaudeQuota(stdout) {
+  const windows = [];
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = line.match(/^([^:]{3,60}):\s*(\d+(?:\.\d+)?)%\s*used(?:\s*[·•-]\s*resets\s+(.+))?$/i);
+    if (!m) continue;
+    const used = Math.max(0, Math.min(100, Number(m[2])));
+    const rem = Math.round((100 - used) * 10) / 10;
+    const label = m[1].replace(/^Current\s+/i, '').trim();
+    windows.push({ label, remainingPct: rem, usedPct: used, resetsAt: '', resetText: (m[3] || '').trim() });
+  }
+  return windows;
+}
+
+function codexWindowLabel(w, fallback) {
+  const mins = Number(w?.window_minutes);
+  if (mins >= 10000) return 'Weekly';
+  if (mins >= 240 && mins <= 360) return '5h';
+  if (mins > 0) return mins >= 1440 ? `${Math.round(mins / 1440)}d` : `${Math.round(mins / 60)}h`;
+  return fallback;
+}
+
+function parseCodexRateLimits(rl) {
+  if (!rl) return [];
+  const windows = [];
+  for (const [slot, fallback] of [['primary', 'Primary'], ['secondary', 'Weekly']]) {
+    const w = rl[slot];
+    if (!w || !Number.isFinite(w.used_percent)) continue;
+    const used = Math.max(0, Math.min(100, Number(w.used_percent)));
+    const rem = Math.round((100 - used) * 10) / 10;
+    const resetsAt = Number.isFinite(w.resets_at) ? iso(w.resets_at * 1000) : '';
+    windows.push({ label: codexWindowLabel(w, fallback), remainingPct: rem, usedPct: used, resetsAt, resetText: '' });
+  }
+  return windows;
+}
+
+async function fetchQuota() {
+  const start = performance.now(), warnings = [];
+  const [agyRes, claudeRes, records] = await Promise.all([
+    runCli([path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'), path.join(os.homedir(), '.local', 'bin', 'agy'), 'agy'], ['-p', '/quota', '--print-timeout', '12s'], 15000),
+    runCli([path.join(os.homedir(), '.local', 'bin', 'claude.exe'), path.join(os.homedir(), '.local', 'bin', 'claude'), 'claude'], ['-p', '/usage', '--no-session-persistence'], 15000),
+    loadRecords(warnings),
+  ]);
+  let latestCodex = null;
+  for (const r of records) {
+    if (r.provider === 'codex' && r.rateLimits && (!latestCodex || r.rateLimits.at >= latestCodex.at)) latestCodex = r.rateLimits;
+  }
+  const agyWin = agyRes.ok ? parseAgyQuota(agyRes.stdout) : [];
+  const claudeWin = claudeRes.ok ? parseClaudeQuota(claudeRes.stdout) : [];
+  const codexWin = parseCodexRateLimits(latestCodex);
+  return {
+    ok: true,
+    fetchedAt: new Date().toISOString(),
+    hostname: os.hostname(),
+    elapsedMs: Math.round(performance.now() - start),
+    providers: {
+      agy: { ok: agyRes.ok && agyWin.length > 0, windows: agyWin, error: agyRes.ok ? (agyWin.length ? '' : 'No quota data') : agyRes.error },
+      claude: { ok: claudeRes.ok && claudeWin.length > 0, windows: claudeWin, error: claudeRes.ok ? (claudeWin.length ? '' : 'No usage data') : claudeRes.error },
+      codex: { ok: codexWin.length > 0, windows: codexWin, asOf: latestCodex?.at || '', error: codexWin.length ? '' : 'No Codex rate-limit snapshot yet' },
+    },
+  };
+}
+
 function integer(value, min) {
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < min)
     throw new Error('Expected a valid integer flag value.');
@@ -575,8 +759,9 @@ function integer(value, min) {
 async function main([command, ...args]) {
   const { values } = parseArgs({ args, options: Object.fromEntries(['days','limit','provider','query','path'].map(k => [k, {type:'string'}])) });
   const provider = values.provider || 'all';
+  if (command === 'quota') return fetchQuota();
   if (command === 'preview' && providers.includes(provider)) return preview({ ...values, provider, limit: integer(values.limit ?? '40', 0) });
-  if (command !== 'scan' || !['all', ...providers].includes(provider)) throw new Error('Expected scan or preview with a supported provider.');
+  if (command !== 'scan' || !['all', ...providers].includes(provider)) throw new Error('Expected scan, preview, or quota with a supported provider.');
   const days = values.days ?? '30';
   if (days !== 'all') integer(days, 1);
   return scan({ days, provider, limit: integer(values.limit ?? '150', 0), query: values.query || '' });

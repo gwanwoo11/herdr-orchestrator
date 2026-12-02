@@ -45,6 +45,20 @@ function ago(iso) {
   if (m < 10080) return Math.floor(m / 1440) + "d";
   return new Date(t).toISOString().slice(5, 10);
 }
+function fmtReset(resetsAt, resetText) {
+  if (resetsAt) {
+    const ms = new Date(resetsAt).getTime() - Date.now();
+    if (!Number.isFinite(ms)) return "";
+    if (ms <= 0) return "reset";
+    const mins = Math.round(ms / 60000);
+    if (mins < 60) return `resets in ${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `resets in ${hrs}h ${mins % 60}m`;
+    const days = Math.floor(hrs / 24);
+    return `resets in ${days}d ${hrs % 24}h`;
+  }
+  return resetText ? `resets ${resetText.replace(/\s*\([^)]+\)\s*$/, "")}` : "";
+}
 const pct = (a, b) => (b > 0 ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
 
 export function renderDeck(v, cx, t) {
@@ -134,15 +148,17 @@ export function renderDeck(v, cx, t) {
     sessions.forEach((s, i) => {
       const on = v.selected?.id === s.id && v.selected?.provider === s.provider;
       const [, pName, pIcon, pTint] = providerInfo(s.provider);
+      const snip = s.snippet && s.snippet !== s.title ? s.snippet : "";
       body.child(v_flex().id("s-" + i).flex_none().px(9).py(7).gap(3).rounded(7).bg(on ? t.selected : t.background).cursor_pointer()
         .hover(e => e.bg(on ? t.selected : t.hover)).on_click((_e, cx) => v.choose(s, cx))
         .child(h_flex().gap(7).items_center()
           .when(!!pIcon, e => e.child(providerIcon(pIcon, pTint, 13, on ? t.foreground : t.muted)))
           .child(text(s.title || s.id, t.foreground, 12.5).font_medium().truncate().flex_1())
           .child(text(ago(s.updatedAt), t.dim, 11).flex_none()))
+        .when(!!snip, e => e.child(div().pl(20).min_w(0).child(text(snip, t.muted, 11).truncate())))
         .child(h_flex().pl(20).gap(5).items_center().min_w(0)
-          .child(text(pName, t.muted, 11).flex_none())
-          .child(text("·", t.dim, 10)).child(text(s.project || "—", t.dim, 11).truncate())
+          .child(text(pName, t.dim, 10.5).flex_none())
+          .child(text("·", t.dim, 10)).child(text(s.project || "—", t.dim, 10.5).truncate())
           .child(div().flex_1())
           .when(!!s.model, e => e.child(tag(s.model)))
           .when(!!s.tokens?.total, e => e.child(text(fmtTokens(s.tokens.total), t.dim, 10.5).flex_none()))));
@@ -224,6 +240,47 @@ export function renderDeck(v, cx, t) {
 
     const section = title => v_flex().gap(8).p(12).rounded(8).bg(t.chrome).border_1().border_color(t.border).child(text(title, t.foreground, 12.5).font_semibold());
     const meter = (share, c) => div().h(6).w_full().rounded(3).bg(t.raised).child(div().h_full().w(`${share}%`).rounded(3).bg(c));
+
+    // Live Remaining Quota (Antigravity /quota, Claude /usage, Codex rate_limits)
+    const q = v.quotas[mkey], qBusy = !!v.quotaLoading[mkey], qErr = v.quotaErrors[mkey];
+    const quotaBox = v_flex().gap(8).p(12).rounded(8).bg(t.chrome).border_1().border_color(t.border)
+      .child(h_flex().gap(8).items_center()
+        .child(text("Remaining Quota", t.foreground, 12.5).font_semibold())
+        .when(!!q?.fetchedAt, e => e.child(text("· " + ago(q.fetchedAt), t.dim, 10.5)))
+        .child(div().flex_1())
+        .child(pill("q-refresh", qBusy ? "Checking…" : "Refresh quota", false, cx => v.loadQuota(machine, cx, true), { h: 22 })));
+    if (qErr) quotaBox.child(text(qErr, t.ansi1, 11));
+    const qCards = h_flex().gap(8).flex_wrap();
+    for (const [p, n, pIcon, pTint] of PROVIDERS) {
+      const info = q?.providers?.[p];
+      const wins = info?.windows ?? [];
+      const w7 = u.rolling?.last7d?.[p];
+      const qCard = v_flex().flex_1().min_w(190).p(10).gap(7).rounded(7).bg(t.background).border_1().border_color(t.border)
+        .child(h_flex().gap(6).items_center()
+          .child(providerIcon(pIcon, pTint, 13, t.muted))
+          .child(text(n, t.foreground, 12).font_medium().flex_1())
+          .when(!!w7?.total, e => e.child(text(`7d ${fmtTokens(w7.total)}`, t.dim, 10))));
+      if (qBusy && !wins.length) {
+        qCard.child(h_flex().gap(6).items_center().child(svg(icon("spinner")).size(12).text_color(t.muted).spin(900)).child(text("Checking live limit…", t.dim, 11)));
+      } else if (wins.length) {
+        for (const w of wins.slice(0, 4)) {
+          const rem = Math.max(0, Math.min(100, Number(w.remainingPct) || 0));
+          const barColor = rem >= 50 ? t.ansi2 : rem >= 20 ? t.ansi3 : t.ansi1;
+          const rst = fmtReset(w.resetsAt, w.resetText);
+          qCard.child(v_flex().gap(3)
+            .child(h_flex().gap(6).items_center()
+              .child(text(w.label, t.muted, 11).truncate().flex_1())
+              .child(text(`${Math.round(rem)}% left`, t.foreground, 11).font_semibold().flex_none()))
+            .child(meter(rem, barColor))
+            .when(!!rst, e => e.child(text(rst, t.dim, 10))));
+        }
+      } else {
+        qCard.child(text(info?.error || "Click Refresh quota to query CLI", t.dim, 10.5));
+      }
+      qCards.child(qCard);
+    }
+    quotaBox.child(qCards);
+    body.child(quotaBox);
 
     const byP = section("By Provider"), pTotal = PROVIDERS.reduce((a, [p]) => a + (u.byProvider?.[p]?.total || 0), 0);
     for (const [p, n, pIcon, pTint] of PROVIDERS) {

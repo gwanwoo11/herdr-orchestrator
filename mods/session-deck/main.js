@@ -22,6 +22,7 @@ export default class SessionDeck extends View {
     this.mode = "sessions"; this.target = "auto"; this.remotes = [];
     this.provider = "all"; this.query = ""; this.days = "30"; this.scope = "current";
     this.scans = {}; this.loading = {}; this.errors = {};
+    this.quotas = {}; this.quotaLoading = {}; this.quotaErrors = {};
     this.selected = null; this.selectedMachine = null; this.preview = null; this.previewError = ""; this.previewLoading = false;
     this.previewGen = 0; this.generation = 0; this.width = 400; this.shownKey = undefined;
     this.handle = cx.focus_handle();
@@ -65,19 +66,52 @@ export default class SessionDeck extends View {
       const key = keyOf(m);
       if (force || (this.scans[key]?.sig !== sig && this.loading[key] !== sig)) this.scanOne(m, cx);
     }
+    if (this.mode === "usage") this.loadQuota(this.machine(), cx, force);
     cx.notify();
+  }
+  loadQuota(m, cx, force = false) {
+    if (checking()) return;
+    const key = keyOf(m);
+    const prev = this.quotas[key];
+    const fresh = prev && (Date.now() - (prev._at || 0)) < 5 * 60 * 1000;
+    if (!force && (fresh || this.quotaLoading[key])) return;
+    this.quotaLoading[key] = true; this.quotaErrors[key] = "";
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const out = await engine(m, ["quota"], 30000);
+        this.quotas[key] = { ...out, _at: Date.now() };
+      } catch (e) {
+        this.quotaErrors[key] = String(e?.message ?? e).slice(0, 300);
+      } finally {
+        delete this.quotaLoading[key];
+        cx.notify();
+      }
+    });
   }
   scanOne(m, cx) {
     if (checking()) return;
     const key = keyOf(m), args = this.scanArgs(), sig = JSON.stringify(args);
     this.loading[key] = sig; this.errors[key] = "";
     cx.spawn(async cx => {
-      try { const out = await engine(m, args); if (this.loading[key] === sig) this.scans[key] = { ...out, sig }; }
+      try {
+        const out = await engine(m, args);
+        if (this.loading[key] === sig) {
+          this.scans[key] = { ...out, sig };
+          if (this.mode === "sessions" && this.width >= 700 && !this.selected && key === keyOf(this.machine()) && out.sessions?.length) {
+            this.choose(out.sessions[0], cx);
+          }
+        }
+      }
       catch (e) { if (this.loading[key] === sig) this.errors[key] = String(e?.message ?? e).slice(0, 400); }
       finally { if (this.loading[key] === sig) delete this.loading[key]; cx.notify(); }
     });
   }
-  set(cx, patch) { Object.assign(this, patch); this.reload(cx); }
+  set(cx, patch) {
+    if ("target" in patch && patch.target !== this.target) this.selected = null;
+    Object.assign(this, patch);
+    this.reload(cx);
+  }
 
   choose(s, cx) {
     this.selected = s; this.selectedMachine = this.machine();
