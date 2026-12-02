@@ -28,11 +28,22 @@ Do NOT blindly run every worker on `ultra` or `max`. Choose effort dynamically p
 - **Hard debugging / performance optimization / multi-file architecture:** Codex `high` or `xhigh`, Claude `--effort high`
 - **Genuine plateau-breaking Moonshot or deep algorithmic breakthrough:** Codex `ultra`, Claude `--effort max`
 
-### Live Visibility in Herdr (Mandatory Pane Layout Rule)
-Always surface spawned workers live so the user can watch them in real time:
-- Place workers on the **right side** of the orchestrator pane (`herdr-app do terminal.keep --terminal <id> --place right`, then `--place down` to stack on the right).
-- **Maximum 4 panes per tab** (including the lead pane in tab 1, or 4 workers per overflow tab). When a tab already has 4 panes, open a new tab (`herdr-app do terminal.keep --terminal <id> --place tab`) for the 5th+ worker and split up to 4 panes there too.
-- Return keyboard focus to the lead orchestrator pane (`herdr-app do pane.focus --terminal $HC_TERMINAL_ID`) after docking workers.
+### Live Visibility in Herdr (Mandatory Pane Layout Rule — Local AND Remote)
+Always surface spawned workers live so the user can watch them in real time, **even when running inside a headless remote Linux server without `herdr-app`**:
+
+- **Maximum 4 panes per tab** (tab 1 holds lead + up to 3 workers; 4th+ workers overflow into new tabs, max 4 workers per overflow tab).
+- **Universal `hc` label method (works on BOTH headless remote servers AND local machines without needing `herdr-app`):**
+  1. Read your own Herdr space and tab IDs from `$HC_TERMINAL_ID`:
+     ```sh
+     hc get "$HC_TERMINAL_ID"   # extract labels["herdr.space"] and labels["herdr.tab"]
+     ```
+     *(Strip any `<machine>/` prefix if ever present — labels always use IDs local to that machine.)*
+  2. For workers 1–3 (fitting into the current tab up to 4 panes total), pass `--keep` and your own space/tab labels on `hc run` (or apply afterward with `hc keep <id> && hc label <id> herdr.space=$SPACE herdr.tab=$TAB`):
+     ```sh
+     hc run --bg --keep --label "herdr.space=$SPACE" --label "herdr.tab=$TAB" --name worker-1 ...
+     ```
+  3. For workers 4+ (overflowing past 4 panes), keep `herdr.space=$SPACE` and assign a fresh tab ID (e.g. `herdr.tab=tb-workers-2` for workers 4–7, `tb-workers-3` for 8–11). The connected Herdr desktop app automatically creates that tab and adopts up to 4 panes into it!
+- **When `herdr-app` IS available locally (optional layout polish):** you may also use `herdr-app do terminal.keep --terminal <id> --place right` (then `--place down` / `--place tab`) and return keyboard focus to `$HC_TERMINAL_ID` (`herdr-app do pane.focus --terminal $HC_TERMINAL_ID`).
 
 ### Windows `hc` Spawn Tip
 On Windows, if `hc run <template>` fails with `cannot start "sh"`, spawn the native binary directly with `--` argv (e.g. `claude.exe --model opus --effort <level> --permission-mode auto`, `codex.exe --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=<level> -s workspace-write -a never`), inspect startup trust/hook prompts via `hc read` + `hc keys`, and deliver the task via `hc send` (avoid double quotes inside PowerShell native args).
