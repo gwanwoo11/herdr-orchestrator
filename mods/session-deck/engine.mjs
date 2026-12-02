@@ -634,20 +634,34 @@ async function preview({ provider, path: file, limit }) {
   return { ok: true, provider, messages, truncated };
 }
 
+function resolveBin(candidates) {
+  const list = [];
+  for (const bin of candidates) {
+    if (!bin) continue;
+    if (path.isAbsolute(bin)) {
+      if (fs.existsSync(bin)) list.push(bin);
+    } else {
+      list.push(bin);
+    }
+  }
+  return list;
+}
+
 function runCli(candidates, args, timeoutMs = 15000) {
   return new Promise(resolve => {
+    const bins = resolveBin(candidates);
     const env = { ...process.env };
     const extra = [path.join(os.homedir(), '.local', 'bin'), path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin')];
     env.PATH = [...extra, env.PATH || ''].filter(Boolean).join(path.delimiter);
     let idx = 0;
     const tryNext = () => {
-      if (idx >= candidates.length) return resolve({ ok: false, error: 'CLI not found' });
-      const bin = candidates[idx++];
+      if (idx >= bins.length) return resolve({ ok: false, error: 'CLI not found' });
+      const bin = bins[idx++];
       let out = '', err = '', done = false;
       let child;
       try {
         child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env, windowsHide: true });
-      } catch (e) {
+      } catch {
         return tryNext();
       }
       const timer = setTimeout(() => {
@@ -658,13 +672,15 @@ function runCli(candidates, args, timeoutMs = 15000) {
       child.on('error', e => {
         clearTimeout(timer);
         if (done) return;
+        done = true;
         if (e.code === 'ENOENT') return tryNext();
-        done = true; resolve({ ok: false, error: e.message });
+        resolve({ ok: false, error: e.message });
       });
       child.on('close', code => {
         clearTimeout(timer);
         if (done) return;
         done = true;
+        if (code === -2) return tryNext();
         resolve({ ok: code === 0, code, stdout: out, stderr: err, error: code === 0 ? '' : (err || out || `exit ${code}`).trim().slice(0, 200) });
       });
     };
@@ -726,9 +742,16 @@ function parseCodexRateLimits(rl) {
 
 async function fetchQuota() {
   const start = performance.now(), warnings = [];
+  const win = process.platform === 'win32';
+  const agyBins = win
+    ? [path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'), path.join(os.homedir(), '.local', 'bin', 'agy.exe'), 'agy.exe', 'agy']
+    : [path.join(os.homedir(), '.local', 'bin', 'agy'), '/usr/local/bin/agy', '/opt/homebrew/bin/agy', 'agy'];
+  const claudeBins = win
+    ? [path.join(os.homedir(), '.local', 'bin', 'claude.exe'), 'claude.exe', 'claude']
+    : [path.join(os.homedir(), '.local', 'bin', 'claude'), '/usr/local/bin/claude', '/opt/homebrew/bin/claude', 'claude'];
   const [agyRes, claudeRes, records] = await Promise.all([
-    runCli([path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'), path.join(os.homedir(), '.local', 'bin', 'agy'), 'agy'], ['-p', '/quota', '--print-timeout', '12s'], 15000),
-    runCli([path.join(os.homedir(), '.local', 'bin', 'claude.exe'), path.join(os.homedir(), '.local', 'bin', 'claude'), 'claude'], ['-p', '/usage', '--no-session-persistence'], 15000),
+    runCli(agyBins, ['-p', '/quota', '--print-timeout', '12s'], 15000),
+    runCli(claudeBins, ['-p', '/usage', '--no-session-persistence'], 15000),
     loadRecords(warnings),
   ]);
   let latestCodex = null;

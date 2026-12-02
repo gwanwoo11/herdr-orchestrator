@@ -50,6 +50,17 @@ function parse(r, where) {
   return out;
 }
 
+const uploads = new Map();
+function ensureUpload(machine, text, h) {
+  const key = machine + "\0" + h;
+  let p = uploads.get(key);
+  if (!p) {
+    p = upload(machine, text, h).finally(() => { if (uploads.get(key) === p) uploads.delete(key); });
+    uploads.set(key, p);
+  }
+  return p;
+}
+
 /** Runs `node engine.mjs ...args` on `machine` (null: this computer) and returns its JSON. */
 export async function engine(machine, args, timeout = 60000) {
   if (!machine) return parse(await exec("node", ["--no-warnings", enginePath(), ...args], { timeout }), "this computer");
@@ -59,7 +70,7 @@ export async function engine(machine, args, timeout = 60000) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const r = await exec("sh", ["-c", RUN, "sh", h, ...args], { on: machine, timeout });
     if (r.code !== 87) return parse(r, machine);
-    if (attempt === 0) await upload(machine, text, h);
+    if (attempt === 0) await ensureUpload(machine, text, h);
   }
   throw new Error("Engine sync to " + machine + " did not take");
 }
