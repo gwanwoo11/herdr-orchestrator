@@ -49,6 +49,16 @@ function scanAutoDock(cx) {
   if (this.dockQueue.length && !this.dockRunning) drainAutoDock.call(this, cx);
 }
 
+async function waitForPane(cx, address, maxMs = 3000) {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    const found = panes().find(p => p.terminal === address);
+    if (found) return found;
+    await cx.sleep(100);
+  }
+  return panes().find(p => p.terminal === address) ?? null;
+}
+
 function drainAutoDock(cx) {
   this.dockRunning = true;
   cx.spawn(async cx => {
@@ -76,12 +86,14 @@ function drainAutoDock(cx) {
           run("pane.focus", { pane: parentPane.pane });
           await cx.sleep(80);
           run("terminal.keep", { terminal: item.address, place: "right" });
+          await waitForPane(cx, item.address);
         } else if (tabPanes.length < 4) {
           const rightPane = tabPanes.filter(p => p.pane !== parentPane.pane).at(-1) ?? parentPane;
           run("tab.select", { id: parentPane.tab });
           run("pane.focus", { pane: rightPane.pane });
           await cx.sleep(80);
           run("terminal.keep", { terminal: item.address, place: "down" });
+          await waitForPane(cx, item.address);
         } else {
           // Overflow into worker tabs: exact 2x2 grid (NW, NE, SW under NW, SE under NE), max 4 panes per tab.
           const list = this.overflowTabs[parentPane.tab] ??= [];
@@ -89,8 +101,7 @@ function drainAutoDock(cx) {
           let ovPanes = ov ? panes().filter(p => p.tab === ov.tab) : [];
           if (!ov || ovPanes.length === 0 || ovPanes.length >= 4) {
             run("terminal.keep", { terminal: item.address, place: "tab" });
-            await cx.sleep(450);
-            const landed = panes().find(p => p.terminal === item.address);
+            const landed = await waitForPane(cx, item.address);
             if (landed) {
               ov = { tab: landed.tab, nw: landed.pane, ne: null };
               list.push(ov);
@@ -103,8 +114,7 @@ function drainAutoDock(cx) {
             run("pane.focus", { pane: ov.nw });
             await cx.sleep(80);
             run("terminal.keep", { terminal: item.address, place: "right" });
-            await cx.sleep(450);
-            const landed = panes().find(p => p.terminal === item.address);
+            const landed = await waitForPane(cx, item.address);
             if (landed) ov.ne = landed.pane;
             continue;
           } else if (ovPanes.length === 2) {
@@ -112,14 +122,15 @@ function drainAutoDock(cx) {
             run("pane.focus", { pane: target.pane });
             await cx.sleep(80);
             run("terminal.keep", { terminal: item.address, place: "down" });
+            await waitForPane(cx, item.address);
           } else {
             const target = ovPanes.find(p => p.pane === ov.ne) ?? ovPanes.at(-1);
             run("pane.focus", { pane: target.pane });
             await cx.sleep(80);
             run("terminal.keep", { terminal: item.address, place: "down" });
+            await waitForPane(cx, item.address);
           }
         }
-        await cx.sleep(450);
       }
       if (orig?.space) {
         if (focused()?.space !== orig.space) { run("space.select", { id: orig.space }); await cx.sleep(100); }
