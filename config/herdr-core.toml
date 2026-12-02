@@ -1,0 +1,2 @@
+# Shared herdr-core defaults applied by install.ps1 / install.sh
+restore_screen = true
