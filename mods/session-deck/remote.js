@@ -1,0 +1,65 @@
+// Runs engine.mjs locally or on a remote machine (synced to ~/.cache/herdr-session-deck once per content hash).
+import { exec, appHome, readTextFile } from "herdr";
+
+const enginePath = () => appHome() + "/mods/session-deck/engine.mjs";
+
+function hash(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = (h * 33 + text.charCodeAt(i)) >>> 0;
+  return h.toString(16) + "-" + text.length;
+}
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function base64(text) {
+  const bytes = unescape(encodeURIComponent(text));
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes.charCodeAt(i), b = bytes.charCodeAt(i + 1), c = bytes.charCodeAt(i + 2);
+    const n = (a << 16) | ((b || 0) << 8) | (c || 0);
+    out += B64[n >> 18 & 63] + B64[n >> 12 & 63] + (i + 1 < bytes.length ? B64[n >> 6 & 63] : "=") + (i + 2 < bytes.length ? B64[n & 63] : "=");
+  }
+  return out;
+}
+
+const DIR = 'D="$HOME/.cache/herdr-session-deck"; ';
+// Node from PATH, else common install dirs, else the newest-looking nvm version.
+// shortcut: nvm pick is lexical (v9 sorts after v20), upgrade to version sort if old nodes linger.
+const RUN = DIR + `[ "$(cat "$D/engine.hash" 2>/dev/null)" = "$1" ] || exit 87; shift
+N=$(command -v node 2>/dev/null)
+if [ -z "$N" ]; then N=$(ls -1d "$HOME"/.nvm/versions/node/v*/bin/node 2>/dev/null | sort -V | tail -n 1); fi
+if [ -z "$N" ]; then for c in /usr/local/bin/node /opt/homebrew/bin/node "$HOME/.local/bin/node" "$HOME"/.volta/bin/node; do [ -x "$c" ] && N="$c"; done; fi
+[ -n "$N" ] || { echo '{"ok":false,"error":"node not found on this machine (PATH or ~/.nvm)"}'; exit 0; }
+exec "$N" --no-warnings "$D/engine.mjs" "$@"`;
+
+async function upload(machine, text, h) {
+  const data = base64(text), CHUNK = 96000; // stays under Linux's 128 KiB per-argument limit
+  for (let i = 0; i < data.length || i === 0; i += CHUNK) {
+    const step = (i === 0 ? 'mkdir -p "$D" && : > "$D/engine.tmp" && ' : "") + 'printf %s "$1" | base64 -d >> "$D/engine.tmp"';
+    const r = await exec("sh", ["-c", DIR + step, "sh", data.slice(i, i + CHUNK)], { on: machine, timeout: 30000 });
+    if (r.code !== 0) throw new Error("Engine upload failed on " + machine + ": " + (r.stderr || "").trim().slice(0, 200));
+  }
+  const r = await exec("sh", ["-c", DIR + 'mv "$D/engine.tmp" "$D/engine.mjs" && printf %s "$1" > "$D/engine.hash"', "sh", h], { on: machine, timeout: 30000 });
+  if (r.code !== 0) throw new Error("Engine install failed on " + machine);
+}
+
+function parse(r, where) {
+  let out;
+  try { out = JSON.parse(r.stdout); }
+  catch (_) { throw new Error(`Engine on ${where} returned no JSON` + (r.stderr ? ": " + r.stderr.trim().slice(0, 240) : ` (exit ${r.code})`)); }
+  if (!out || out.ok === false) throw new Error(out?.error || `Engine on ${where} failed`);
+  return out;
+}
+
+/** Runs `node engine.mjs ...args` on `machine` (null: this computer) and returns its JSON. */
+export async function engine(machine, args, timeout = 60000) {
+  if (!machine) return parse(await exec("node", ["--no-warnings", enginePath(), ...args], { timeout }), "this computer");
+  const text = await readTextFile(enginePath());
+  if (!text) throw new Error("engine.mjs is missing from the session-deck mod");
+  const h = hash(text);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await exec("sh", ["-c", RUN, "sh", h, ...args], { on: machine, timeout });
+    if (r.code !== 87) return parse(r, machine);
+    if (attempt === 0) await upload(machine, text, h);
+  }
+  throw new Error("Engine sync to " + machine + " did not take");
+}

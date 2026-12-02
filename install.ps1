@@ -1,6 +1,6 @@
-# Install herdr-orchestrator (templates, neon-orchestrator skill, restore_screen, and Herdr session mods) on Windows.
+# Install herdr-orchestrator (templates, neon-orchestrator skill, restore_screen, session-deck mod, and herdr-revive) on Windows.
 #   -All        also install the official herdr-core global skill via npx skills
-#   -SkipMods   skip installing/updating herdr-revive and herdr-session-hub mods
+#   -SkipMods   skip installing/updating session-deck and herdr-revive mods
 param(
   [switch]$All,
   [switch]$SkipMods
@@ -26,7 +26,7 @@ function Ensure-RestoreScreen([string]$ConfigPath) {
   }
 }
 
-function Merge-GlobalKey([string]$KeysPath, [string]$Key, [string]$Action) {
+function Set-GlobalKey([string]$KeysPath, [string]$Key, [string]$Action, [switch]$Force) {
   if (-not (Test-Path -LiteralPath $KeysPath)) { return }
   $keys = Get-Content -LiteralPath $KeysPath -Raw | ConvertFrom-Json
   if (-not $keys.PSObject.Properties['global']) {
@@ -36,6 +36,10 @@ function Merge-GlobalKey([string]$KeysPath, [string]$Key, [string]$Action) {
     $keys.global | Add-Member -NotePropertyName $Key -NotePropertyValue $Action
     [System.IO.File]::WriteAllText($KeysPath, ($keys | ConvertTo-Json -Depth 10) + "`n", (New-Object System.Text.UTF8Encoding($false)))
     "bound key: $Key -> $Action"
+  } elseif ($Force -and $keys.global.$Key -ne $Action) {
+    $keys.global.$Key = $Action
+    [System.IO.File]::WriteAllText($KeysPath, ($keys | ConvertTo-Json -Depth 10) + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    "updated key: $Key -> $Action"
   }
 }
 
@@ -81,13 +85,30 @@ if ($All) {
   npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y
 }
 
-# 6. Install Herdr session persistence & history mods (herdr-revive + herdr-session-hub)
+# 6. Install Herdr mods (session-deck + herdr-revive) and layout
 if (-not $SkipMods) {
   $modsDir = Join-Path $appHome 'mods'
+  $layoutsDir = Join-Path $appHome 'layouts'
   $keysPath = Join-Path $appHome 'keys.json'
-  New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
+  New-Item -ItemType Directory -Force -Path $modsDir, $layoutsDir | Out-Null
 
-  # 6a. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
+  # 6a. session-deck (local + remote Antigravity/Claude/Codex sessions + Usage dashboard)
+  $deckSrc = Join-Path $root 'mods\session-deck'
+  $deckDst = Join-Path $modsDir 'session-deck'
+  New-Item -ItemType Directory -Force -Path $deckDst | Out-Null
+  Get-ChildItem -LiteralPath $deckSrc -File | Where-Object { $_.Name -notin 'gpui-kit.d.ts', 'jsconfig.json', 'CONTRACT.md' } | ForEach-Object {
+    Copy-Item -Force -LiteralPath $_.FullName -Destination (Join-Path $deckDst $_.Name)
+  }
+  $layoutSrc = Join-Path $root 'layouts\session-deck.json'
+  if (Test-Path -LiteralPath $layoutSrc) {
+    Copy-Item -Force -LiteralPath $layoutSrc -Destination (Join-Path $layoutsDir 'session-deck.json')
+    "installed layout: $(Join-Path $layoutsDir 'session-deck.json')"
+  }
+  if (Get-Command herdr-app -ErrorAction SilentlyContinue) { herdr-app check $deckDst }
+  Set-GlobalKey $keysPath 'ctrl-shift-h' 'mod.open:session-deck' -Force
+  "installed mod: $deckDst"
+
+  # 6b. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
   $reviveDst = Join-Path $modsDir 'revive'
   $tmpRevive = Join-Path $env:TEMP ("herdr-revive-" + [guid]::NewGuid().ToString('N'))
   try {
@@ -98,63 +119,9 @@ if (-not $SkipMods) {
     if (Get-Command node -ErrorAction SilentlyContinue) {
       node (Join-Path $reviveDst 'revive.mjs') install --pwsh --powershell
     }
-    Merge-GlobalKey $keysPath 'ctrl-shift-r' 'mod.open:revive'
+    Set-GlobalKey $keysPath 'ctrl-shift-r' 'mod.open:revive'
   } finally {
     if (Test-Path -LiteralPath $tmpRevive) { Remove-Item -Recurse -Force -LiteralPath $tmpRevive -ErrorAction SilentlyContinue }
-  }
-
-  # 6b. Skynettheone/herdr-session-hub (Windows x64 History & Usage panel; requires Python 3.14)
-  $hasPy314 = $false
-  if (Get-Command python -ErrorAction SilentlyContinue) {
-    $pyVer = & python -I -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
-    if ($pyVer -eq '3.14') { $hasPy314 = $true }
-  }
-  if ($hasPy314) {
-    $tmpHub = Join-Path $env:TEMP ("herdr-session-hub-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $tmpHub | Out-Null
-    try {
-      $zipUrl = 'https://github.com/Skynettheone/herdr-session-hub/releases/download/v0.1.0/herdr-session-hub-0.1.0-windows-x64-20261112112444.zip'
-      $zipPath = Join-Path $tmpHub 'bundle.zip'
-      $shaPath = Join-Path $tmpHub 'bundle.zip.sha256'
-      Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
-      Invoke-WebRequest -Uri "$zipUrl.sha256" -OutFile $shaPath -UseBasicParsing
-      $expected = ((Get-Content $shaPath -Raw).Trim() -split '\s+')[0].ToLower()
-      $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLower()
-      if ($expected -ne $actual) { throw "herdr-session-hub SHA256 mismatch" }
-      $ext = Join-Path $tmpHub 'extracted'
-      Expand-Archive -LiteralPath $zipPath -DestinationPath $ext -Force
-      $bundleRoot = (Get-ChildItem -LiteralPath $ext -Directory | Select-Object -First 1).FullName
-      python -I -B (Join-Path $bundleRoot 'scripts\verify-package.py') $bundleRoot
-      if ($LASTEXITCODE -ne 0) { throw "herdr-session-hub integrity check failed" }
-
-      $version = (Get-Content -LiteralPath (Join-Path $bundleRoot 'version.json') -Raw | ConvertFrom-Json).version
-      $hubDst = Join-Path $modsDir 'session-hub'
-      $runtimeRoot = Join-Path $appHome ("data\session-hub-runtime\" + $version + '-' + [guid]::NewGuid().ToString('N'))
-      New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null
-      $venv = Join-Path $runtimeRoot 'venv'
-      python -I -m venv $venv
-      $runtimePython = Join-Path $venv 'Scripts\python.exe'
-      & $runtimePython -I -m pip install --quiet --no-index --find-links (Join-Path $bundleRoot 'wheelhouse') --require-hashes -r (Join-Path $bundleRoot 'requirements-windows.lock')
-      $staging = Join-Path $modsDir ('.session-hub-stage-' + [guid]::NewGuid().ToString('N'))
-      New-Item -ItemType Directory -Force -Path $staging | Out-Null
-      foreach ($name in @('main.js','model.js','ui.js','usage.js','tabs.js','mod.json')) {
-        Copy-Item -LiteralPath (Join-Path $bundleRoot "mods\session-hub\$name") -Destination $staging
-      }
-      foreach ($dir in @('icons','assets','helper')) {
-        Copy-Item -LiteralPath (Join-Path $bundleRoot "mods\session-hub\$dir") -Destination $staging -Recurse
-      }
-      $rtJson = (@{schema=1;python=$runtimePython;helper=(Join-Path $hubDst 'helper\hub.py');state=(Join-Path $appHome 'data\session-hub');base=$hubDst} | ConvertTo-Json)
-      [System.IO.File]::WriteAllText((Join-Path $staging 'runtime.json'), $rtJson, (New-Object System.Text.UTF8Encoding($false)))
-      if (Get-Command herdr-app -ErrorAction SilentlyContinue) { herdr-app check $staging }
-      if (Test-Path -LiteralPath $hubDst) { Remove-Item -Recurse -Force -LiteralPath $hubDst }
-      Move-Item -LiteralPath $staging -Destination $hubDst
-      Merge-GlobalKey $keysPath 'ctrl-shift-h' 'mod.open:session-hub'
-      "installed mod: $hubDst"
-    } finally {
-      if (Test-Path -LiteralPath $tmpHub) { Remove-Item -Recurse -Force -LiteralPath $tmpHub -ErrorAction SilentlyContinue }
-    }
-  } else {
-    "skipped herdr-session-hub (Python 3.14 required on Windows)"
   }
 }
 

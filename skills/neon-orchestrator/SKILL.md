@@ -19,8 +19,23 @@ Always verify templates with `hc templates` before launching:
 | Template | Engine / Role | Workspace Strategy |
 |---|---|---|
 | `opus-worker` | Claude 5.5 Opus (`claude --model opus --permission-mode auto`) — structured implementation, architecture, clean integration | Main workspace, **explicit non-overlapping file scope** |
-| `astra-opt` | GPT-6.2 Astra (`codex --no-daemon ... ultra`) — deep optimization and maximizing quantifiable metrics | Main workspace, **explicit non-overlapping file scope** |
+| `astra-opt` | GPT-6.2 Astra (`codex --no-daemon ... high`) — deep optimization and maximizing quantifiable metrics | Main workspace, **explicit non-overlapping file scope** |
 | `astra-moonshot` | GPT-6.2 Astra (`codex --no-daemon ... ultra`) — high-risk, unconventional hypotheses to break plateaus | **Isolated `git worktree` + dedicated branch** |
+
+### Reasoning Effort Selection (Mandatory — Match Effort to Complexity)
+Do NOT blindly run every worker on `ultra` or `max`. Choose effort dynamically per task when launching:
+- **Routine implementation / UI / scanners / glue code:** Codex `model_reasoning_effort=medium` (or `high`), Claude `--effort medium` (or `high`)
+- **Hard debugging / performance optimization / multi-file architecture:** Codex `high` or `xhigh`, Claude `--effort high`
+- **Genuine plateau-breaking Moonshot or deep algorithmic breakthrough:** Codex `ultra`, Claude `--effort max`
+
+### Live Visibility in Herdr (Mandatory Pane Layout Rule)
+Always surface spawned workers live so the user can watch them in real time:
+- Place workers on the **right side** of the orchestrator pane (`herdr-app do terminal.keep --terminal <id> --place right`, then `--place down` to stack on the right).
+- **Maximum 4 panes per tab** (including the lead pane in tab 1, or 4 workers per overflow tab). When a tab already has 4 panes, open a new tab (`herdr-app do terminal.keep --terminal <id> --place tab`) for the 5th+ worker and split up to 4 panes there too.
+- Return keyboard focus to the lead orchestrator pane (`herdr-app do pane.focus --terminal $HC_TERMINAL_ID`) after docking workers.
+
+### Windows `hc` Spawn Tip
+On Windows, if `hc run <template>` fails with `cannot start "sh"`, spawn the native binary directly with `--` argv (e.g. `claude.exe --model opus --effort <level> --permission-mode auto`, `codex.exe --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=<level> -s workspace-write -a never`), inspect startup trust/hook prompts via `hc read` + `hc keys`, and deliver the task via `hc send` (avoid double quotes inside PowerShell native args).
 
 ## Workflow
 

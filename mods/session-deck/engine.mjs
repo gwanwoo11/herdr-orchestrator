@@ -1,0 +1,585 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import * as zlib from 'node:zlib';
+import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const providers = ['agy', 'claude', 'codex'];
+const fields = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'total'];
+const emptyTokens = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 });
+const emptyStats = () => ({ sessions: 0, ...emptyTokens(), costUsd: 0 });
+const number = value => Number.isFinite(value) && value >= 0 ? value : 0;
+const iso = value => {
+  const ms = typeof value === 'number' ? value : Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+};
+
+// Estimated USD per million tokens: uncached input, output (includes thinking),
+// cache read, short-lived cache write. Family matches use a representative
+// standard text rate; plan discounts, long context and storage are excluded.
+// https://platform.claude.com/docs/en/about-claude/pricing
+// https://developers.openai.com/api/docs/pricing
+// https://ai.google.dev/gemini-api/docs/pricing
+const prices = [
+  [/fable|mythos/i, [8, 40, 0.4, 10]],
+  [/opus-5[.-]5/i, [4, 20, 0.2, 5]],
+  [/opus/i, [5, 25, 0.5, 6.25]],
+  [/sonnet-5/i, [2, 10, 0.1, 2.5]],
+  [/sonnet/i, [3, 15, 0.3, 3.75]],
+  [/haiku-5/i, [0.1, 0.5, 0.005, 0.125]],
+  [/haiku/i, [1, 5, 0.1, 1.25]],
+  [/6\.2-astra/i, [8, 40, 0.4, 10]],
+  [/astra/i, [10, 50, 1, 12.5]],
+  [/terra/i, [1, 5, 0.05, 1.25]],
+  [/luna/i, [0.1, 0.5, 0.01, 0.125]],
+  [/sol/i, [2, 10, 0.1, 2.5]],
+  [/\bo4-mini/i, [1.1, 4.4, 0.275, 1.1]],
+  [/\bo3\b/i, [2, 8, 0.5, 2]],
+  [/gpt-5/i, [1.75, 14, 0.175, 1.75]],
+  [/neon/i, [3, 15, 0.15, 3]],
+  [/flash/i, [0.3, 2.5, 0.03, 0.3]],
+  [/gemini.*pro/i, [1.25, 10, 0.125, 1.25]],
+];
+const familyFallback = { agy: 'neon', claude: 'sonnet', codex: 'sol' };
+function estimatedCost(provider, model, t) {
+  const rates = prices.find(([re]) => re.test(model)) ?? prices.find(([re]) => re.test(familyFallback[provider]));
+  const [input, output, read, write] = rates[1];
+  return (t.input * input + t.output * output + t.cacheRead * read + t.cacheWrite * write) / 1e6;
+}
+
+function tokens(provider, raw) {
+  const input = number(raw.input_tokens);
+  const cacheRead = number(raw.cache_read_input_tokens ?? raw.cached_input_tokens ?? raw.cache_read_tokens);
+  const cacheWrite = number(raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens);
+  const output = number(raw.output_tokens);
+  const reasoning = number(raw.reasoning_output_tokens ?? raw.output_tokens_details?.thinking_tokens);
+  // Codex input already includes cached tokens. Both reasoning counters are
+  // subsets of output. Expose disjoint input/cache categories for aggregation.
+  const fresh = provider === 'codex' ? Math.max(0, input - cacheRead - cacheWrite) : input;
+  return { input: fresh, output, cacheRead, cacheWrite, reasoning,
+    total: provider === 'codex' && Number.isFinite(raw.total_tokens) ? raw.total_tokens : fresh + cacheRead + cacheWrite + output };
+}
+
+function add(target, t) {
+  for (const key of fields) target[key] += t[key];
+}
+
+function messageText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter(b => b && ['text', 'input_text', 'output_text'].includes(b.type))
+    .map(b => typeof b.text === 'string' ? b.text : '').join('\n');
+}
+function cleanPrompt(text) {
+  const request = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  if (request) return request[1].trim();
+  return text.replace(/<(system-reminder|command-[\w-]+|local-command-[\w-]+|environment_context|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/^# AGENTS\.md instructions[^\n]*$/gim, '').trim();
+}
+function titleOf(text) {
+  return text.trim().split(/\r?\n/, 1)[0].trim().slice(0, 200);
+}
+
+// Split bytes before UTF-8 decoding. A single large tool result can cross
+// dozens of buffers. Keep its pieces without repeatedly copying the prefix.
+function lineReader(visit) {
+  let pending = [];
+  function emit(end) {
+    if (pending.length) {
+      pending.push(end);
+      const line = Buffer.concat(pending);
+      pending = [];
+      return visit(line);
+    }
+    if (end.length) return visit(end);
+  }
+  return {
+    push(chunk) {
+      let from = 0;
+      for (let nl; (nl = chunk.indexOf(10, from)) !== -1; from = nl + 1) {
+        if (emit(chunk.subarray(from, nl)) === false) return false;
+      }
+      if (from < chunk.length) pending.push(chunk.subarray(from));
+      return true;
+    },
+    end() { if (pending.length) emit(Buffer.alloc(0)); },
+  };
+}
+
+function readRange(fd, start, len) {
+  const buf = Buffer.allocUnsafe(len);
+  let n = 0;
+  while (n < len) {
+    const got = fs.readSync(fd, buf, n, len - n, start + n);
+    if (!got) break;
+    n += got;
+  }
+  return buf.subarray(0, n);
+}
+
+// For seekable rollouts inspect both ends first. Ordinals can prove which
+// single oversized record straddles the gap. Opaque tool output needs no
+// middle read. If the gap might contain turns or usage, scan it in chunks.
+function readPlain(file, size, visit, seek) {
+  const fd = fs.openSync(file, 'r');
+  const reader = lineReader(visit);
+  try {
+    let pos = 0, end = size, tail;
+    if (seek && size > 80 * 1024) {
+      const head = readRange(fd, 0, 16 * 1024);
+      tail = readRange(fd, size - 64 * 1024, 64 * 1024);
+      end = size - tail.length;
+      pos = head.length;
+      const fragment = head.subarray(head.lastIndexOf(10) + 1).toString('utf8', 0, 1024);
+      const suffix = tail.indexOf(10);
+      const next = suffix >= 0 ? tail.toString('utf8', suffix + 1, suffix + 1025) : '';
+      const ordinal = fragment.match(/^\s*\{"timestamp":"[^"]*","ordinal":(\d+),"type":"response_item","payload":\{"type":"(?:function_call_output|custom_tool_call_output|reasoning)"/);
+      const after = next.match(/^\s*\{"timestamp":"[^"]*","ordinal":(\d+),/);
+      if (ordinal && after && Number(after[1]) === Number(ordinal[1]) + 1) {
+        if (!reader.push(head.subarray(0, head.lastIndexOf(10) + 1))) return;
+        tail = tail.subarray(suffix + 1);
+        pos = end;
+      } else if (!reader.push(head)) return;
+    }
+    while (pos < end) {
+      const chunk = readRange(fd, pos, Math.min(end - pos, 512 * 1024));
+      if (!chunk.length || !reader.push(chunk)) return;
+      pos += chunk.length;
+    }
+    if (!tail || reader.push(tail)) reader.end();
+  } finally { fs.closeSync(fd); }
+}
+
+async function readRows(file, size, provider, callback, preview = false) {
+  function visit(line) {
+    // Most bytes in real histories are tools, environment snapshots and
+    // request blobs. Discard common opaque records before decoding their JSON.
+    const prefix = line.toString('utf8', 0, 185);
+    if (provider === 'claude' && /^\{"type":"(?:api-request|attachment|file-history-snapshot|progress|data-flow-records)/.test(prefix)) return;
+    if (provider === 'codex' && /"type":"(?:function_call_output|custom_tool_call_output|reasoning|compaction|world_state|additional_tools|function_call|custom_tool_call)"/.test(prefix)) return;
+    let row;
+    try { row = JSON.parse(line.toString('utf8')); } catch { return; } // Includes partially appended JSON.
+    if (row && typeof row === 'object') return callback(row);
+  }
+  if (!file.endsWith('.zst')) return readPlain(file, size, visit, provider === 'codex' && !preview);
+  const reader = lineReader(visit);
+  const input = fs.createReadStream(file);
+  const decoder = zlib.createZstdDecompress();
+  input.on('error', err => decoder.destroy(err));
+  try {
+    for await (const chunk of input.pipe(decoder)) if (!reader.push(chunk)) return;
+    reader.end();
+  } finally { input.destroy(); decoder.destroy(); }
+}
+
+function newRecord(provider, file, id) {
+  return { id, provider, title: '', cwd: '', model: '', createdAt: '', updatedAt: '', turns: 0,
+    path: file, canResume: true, canFork: provider !== 'agy', buckets: new Map() };
+}
+function timeRange(record, time) {
+  const ts = iso(time);
+  if (ts && (!record.createdAt || record.createdAt > ts)) record.createdAt = ts;
+  if (ts && record.updatedAt < ts) record.updatedAt = ts;
+  return ts;
+}
+function addBucket(map, day, model, usage) {
+  const key = day + '\t' + model;
+  let bucket = map.get(key);
+  if (!bucket) { bucket = { day, model, ...emptyTokens() }; map.set(key, bucket); }
+  add(bucket, usage);
+}
+function finalize(record, fallback) {
+  record.createdAt ||= fallback;
+  record.updatedAt ||= record.createdAt;
+  record.model ||= 'unknown';
+  record.buckets = Array.from(record.buckets.values());
+  return record;
+}
+
+async function parseAgy(file, stat, id) {
+  const r = newRecord('agy', file, id);
+  await readRows(file, stat.size, 'agy', e => {
+    const ts = timeRange(r, e.created_at);
+    if (e.type === 'USER_INPUT') {
+      r.turns++;
+      r.title ||= titleOf(cleanPrompt(messageText(e.content)));
+    } else if (e.type === 'PLANNER_RESPONSE') {
+      r.model = e.model || r.model;
+      addBucket(r.buckets, (ts || iso(stat.mtimeMs)).slice(0, 10), r.model || 'unknown', tokens('agy', e));
+    }
+  });
+  return finalize(r, iso(stat.mtimeMs));
+}
+
+async function parseClaude(file, stat, id) {
+  const r = newRecord('claude', file, id);
+  const messages = new Map(), requestKeys = new Map();
+  let custom = '', summary = '', isMain = false, sidechain = false;
+  await readRows(file, stat.size, 'claude', e => {
+    custom = e.customTitle || custom;
+    summary = e.summary || summary;
+    if (e.type !== 'user' && e.type !== 'assistant') return;
+    if (e.isSidechain) { sidechain = true; return; }
+    isMain = true;
+    r.id = e.sessionId || r.id;
+    r.cwd = e.cwd || r.cwd;
+    const ts = timeRange(r, e.timestamp) || iso(stat.mtimeMs);
+    const m = e.message;
+    if (e.type === 'user') {
+      const prompt = !e.isMeta && cleanPrompt(messageText(m?.content));
+      if (prompt) { r.turns++; r.title ||= titleOf(prompt); }
+      return;
+    }
+    if (!m?.usage || m.model === '<synthetic>') return;
+    r.model = m.model || r.model;
+    // A request id is a fallback for old records without a message id.
+    const request = e.requestId;
+    const key = m.id || requestKeys.get(request) || request || e.uuid || file + '#' + messages.size;
+    let prev = messages.get(key);
+    if (m.id && request) {
+      if (!prev && messages.has(request)) { prev = messages.get(request); messages.delete(request); }
+      requestKeys.set(request, m.id);
+    }
+    const t = tokens('claude', m.usage);
+    if (prev) {
+      for (const k of fields) t[k] = Math.max(t[k], prev[3][k]);
+      t.total = t.input + t.output + t.cacheRead + t.cacheWrite;
+    }
+    messages.set(key, [key, prev?.[1] ?? ts.slice(0, 10), m.model || prev?.[2] || 'unknown', t]);
+  });
+  if (!isMain && sidechain) return null;
+  r.title = titleOf(custom || summary || r.title);
+  r.messages = [...messages.values()];
+  return finalize(r, iso(stat.mtimeMs));
+}
+
+function codexMessage(e) {
+  const p = e.payload;
+  if (e.type === 'response_item' && ['user','assistant'].includes(p?.role)) {
+    return { role: p.role, text: messageText(p.content), source: 'response' };
+  }
+  if (e.type === 'event_msg' && ['user_message','agent_message'].includes(p?.type)) {
+    return { role: p.type === 'user_message' ? 'user' : 'assistant', text: messageText(p.message), source: 'event' };
+  }
+}
+
+// Codex may serialize one utterance twice (event_msg and response_item).
+// Only pair opposite representations; repeated identical user turns are valid.
+function uniqueCodexMessage(last, e) {
+  const msg = codexMessage(e);
+  if (!msg) return;
+  if (msg.role === 'user') msg.text = cleanPrompt(msg.text);
+  if (!msg.text) return;
+  if (last.source && last.source !== msg.source && last.role === msg.role && last.text === msg.text) {
+    last.source = '';
+    return;
+  }
+  Object.assign(last, msg);
+  return msg;
+}
+async function parseCodex(file, stat, id) {
+  const r = newRecord('codex', file, id);
+  let prev = emptyTokens(), metaTime = '';
+  const last = {};
+  await readRows(file, stat.size, 'codex', e => {
+    const p = e.payload;
+    if (!p) return;
+    const ts = timeRange(r, e.timestamp);
+    if (e.type === 'session_meta') {
+      r.id = p.id || r.id;
+      r.cwd = p.cwd || r.cwd;
+      metaTime = iso(p.timestamp) || metaTime;
+    } else if (e.type === 'turn_context') {
+      r.model = p.model || r.model;
+      r.cwd ||= p.cwd || '';
+    } else if (e.type === 'event_msg' && p.type === 'token_count' && p.info?.total_token_usage) {
+      const cumulative = tokens('codex', p.info.total_token_usage);
+      const delta = emptyTokens();
+      for (const k of fields) delta[k] = cumulative[k] - prev[k];
+      if (delta.total < 0) {
+        // A restarted counter supersedes the earlier snapshot for this file.
+        r.buckets.clear();
+        Object.assign(delta, cumulative);
+      }
+      if (fields.some(k => delta[k])) addBucket(r.buckets, (ts || iso(stat.mtimeMs)).slice(0, 10), r.model || 'unknown', delta);
+      prev = cumulative;
+    } else {
+      const msg = uniqueCodexMessage(last, e);
+      if (msg?.role === 'user') { r.turns++; r.title ||= titleOf(msg.text); }
+    }
+  });
+  r.createdAt = metaTime || r.createdAt;
+  return finalize(r, iso(stat.mtimeMs));
+}
+
+function entries(dir, warnings) {
+  try { return fs.readdirSync(dir, { withFileTypes: true }); }
+  catch (e) {
+    if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') warnings.push(`Cannot list ${dir}: ${e.message}`);
+    return [];
+  }
+}
+function fileStat(file) {
+  return fs.statSync(file, { throwIfNoEntry: false });
+}
+function workspace(uris) {
+  try {
+    const [uri] = JSON.parse(uris);
+    const url = new URL(uri);
+    if (url.protocol !== 'file:') return '';
+    let p = decodeURIComponent(url.pathname);
+    if (process.platform === 'win32') {
+      p = p.replace(/^\/([a-z]):/i, (_, drive) => drive.toUpperCase() + ':').replaceAll('/', '\\');
+      if (url.hostname) p = '\\\\' + url.hostname + p;
+    }
+    return p;
+  } catch { return ''; }
+}
+async function agyIndex(home, warnings) {
+  const rows = new Map(), file = path.join(home, 'conversation_summaries.db');
+  if (!fs.existsSync(file)) return rows;
+  let db;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    try { db = new DatabaseSync(file, { readOnly: true }); }
+    catch (err) {
+      // A checkpointed WAL database on read-only storage cannot create its
+      // shared-memory sidecar. Immutable mode is safe only without a live WAL.
+      if (fileStat(file + '-wal')?.size) throw err;
+      db = new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
+    }
+    const columns = db.prepare('PRAGMA table_info(conversation_summaries)').all().map(c => c.name);
+    const select = ['conversation_id','parent_conversation_id','title','workspace_uris','last_modified_time','created_at']
+      .filter(c => columns.includes(c)).join(',');
+    for (const row of db.prepare('SELECT ' + select + ' FROM conversation_summaries').all()) rows.set(row.conversation_id, row);
+  } catch (e) { warnings.push(`Antigravity metadata unavailable; using transcripts (${e.code || e.message}).`); }
+  finally { db?.close(); }
+  return rows;
+}
+function discover(roots, agyRows, warnings) {
+  const files = [];
+  const brain = path.join(roots.agy, 'brain');
+  const ids = new Set([...agyRows.keys(), ...entries(brain, warnings).filter(e => e.isDirectory()).map(e => e.name)]);
+  for (const id of ids) {
+    if (!id || /[\\/]/.test(id) || id === '.' || id === '..' || agyRows.get(id)?.parent_conversation_id) continue;
+    files.push(['agy', path.join(brain, id, '.system_generated', 'logs', 'transcript.jsonl'), id]);
+  }
+  const projects = path.join(roots.claude, 'projects');
+  for (const project of entries(projects, warnings)) {
+    if (!project.isDirectory()) continue;
+    const dir = path.join(projects, project.name);
+    for (const e of entries(dir, warnings)) {
+      // Legacy sidechains are flat agent-<hex> files with the parent's
+      // sessionId. Newer Claude versions place them under subagents/.
+      if (e.isFile() && e.name.endsWith('.jsonl') && !/^(?:workflow-)?agent-[a-f\d]+\.jsonl$/i.test(e.name))
+        files.push(['claude', path.join(dir, e.name), e.name.slice(0, -6)]);
+    }
+  }
+  let skipped = 0;
+  function rollouts(dir) {
+    for (const e of entries(dir, warnings)) {
+      const file = path.join(dir, e.name);
+      if (e.isDirectory()) { rollouts(file); continue; }
+      if (!e.isFile() || !/^rollout-.*\.jsonl(?:\.zst)?$/.test(e.name)) continue;
+      if (e.name.endsWith('.zst') && !zlib.createZstdDecompress) { skipped++; continue; }
+      files.push(['codex', file, e.name.replace(/^rollout-|\.jsonl(?:\.zst)?$/g, '')]);
+    }
+  }
+  rollouts(path.join(roots.codex, 'sessions'));
+  if (skipped) warnings.push(`Skipped ${skipped} compressed Codex rollouts; this Node runtime lacks zstd.`);
+  return files;
+}
+
+function readCache(file) {
+  try {
+    const cache = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (cache.version === 1 && cache.files && typeof cache.files === 'object') return cache.files;
+  } catch { /* missing, interrupted or obsolete cache */ }
+  return {};
+}
+function saveCache(file, files, warnings) {
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, files }), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } catch (e) { warnings.push(`Cache could not be saved: ${e.message}`); }
+  finally { try { fs.unlinkSync(tmp); } catch { /* renamed or never created */ } }
+}
+
+async function codexTitles(home, warnings) {
+  const index = path.join(home, 'session_index.jsonl'), titles = new Map();
+  try {
+    const stat = fileStat(index);
+    if (stat) await readRows(index, stat.size, '', e => {
+      if (e.id && (e.thread_name || e.title)) titles.set(e.id, e.thread_name || e.title);
+    });
+  } catch (e) { warnings.push(`Cannot read Codex session index: ${e.message}`); }
+  return titles;
+}
+
+async function loadRecords(warnings) {
+  const roots = { agy: process.env.AGY_HOME || path.join(os.homedir(), '.gemini', 'antigravity-cli'),
+    claude: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
+    codex: process.env.CODEX_HOME || path.join(os.homedir(), '.codex') };
+  const cacheDir = process.env.SESSION_DECK_CACHE_DIR || path.join(os.tmpdir(), 'herdr-session-deck' + (process.getuid ? '-' + process.getuid() : ''));
+  const cacheFile = path.join(cacheDir, 'cache-v1.json');
+  const old = readCache(cacheFile), fresh = Object.create(null);
+  const index = await agyIndex(roots.agy, warnings), titles = await codexTitles(roots.codex, warnings);
+  const parsers = { agy: parseAgy, claude: parseClaude, codex: parseCodex };
+  const records = new Map();
+  let dirty = false;
+  for (const [provider, file, id] of discover(roots, index, warnings)) {
+    try {
+      const stat = fileStat(file), metadata = provider === 'agy' && index.get(id);
+      let r;
+      if (stat?.isFile()) {
+        const cached = old[file];
+        if (cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+          fresh[file] = cached;
+        } else {
+          const record = await parsers[provider](file, stat, id);
+          fresh[file] = { mtimeMs: stat.mtimeMs, size: stat.size, record };
+          dirty = true;
+        }
+        r = fresh[file].record;
+      } else if (metadata) {
+        r = finalize(newRecord('agy', file, id), iso(metadata.created_at || metadata.last_modified_time) || iso(0));
+      }
+      if (!r) continue;
+      // Overlay indexes without persisting their values in transcript caches.
+      r = { ...r };
+      if (metadata) {
+        r.title = metadata.title || r.title;
+        r.cwd = workspace(metadata.workspace_uris) || r.cwd;
+        const modified = iso(metadata.last_modified_time);
+        if (modified > r.updatedAt) r.updatedAt = modified;
+      } else if (provider === 'codex') r.title = titles.get(r.id) || r.title;
+      r.title = titleOf(r.title) || r.id;
+      r.project = r.cwd.split(/[\\/]/).filter(Boolean).at(-1) || '';
+      const key = provider + '\t' + r.id;
+      const existing = records.get(key);
+      if (!existing || r.updatedAt > existing.updatedAt ||
+        (r.updatedAt === existing.updatedAt && existing.path.endsWith('.zst'))) records.set(key, r);
+    } catch (e) { warnings.push(`Cannot scan ${file}: ${e.message}`); }
+  }
+  if (dirty || Object.keys(old).length !== Object.keys(fresh).length) saveCache(cacheFile, fresh, warnings);
+  return [...records.values()];
+}
+
+function aggregate(records, days, now) {
+  // Calendar-day buckets are UTC, including the current partial day.
+  const cutoff = days === 'all' ? '' : iso(Date.parse(now.slice(0, 10)) - (Number(days) - 1) * 86400000).slice(0, 10);
+  const totals = emptyStats(), byProvider = Object.fromEntries(providers.map(p => [p, emptyStats()]));
+  const byDay = new Map(), byModel = new Map(), seenClaude = new Set();
+  // Claude forked histories may retain their parent's message IDs. Give the
+  // original (oldest) transcript credit exactly once across the usage cards.
+  records.sort((a,b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  for (const r of records) {
+    const { provider } = r;
+    const seenModels = new Set();
+    function countModel(model) {
+      const key = provider + '\t' + model;
+      let row = byModel.get(key);
+      if (!row) { row = { provider, model, ...emptyStats() }; byModel.set(key, row); }
+      if (!seenModels.has(model)) { row.sessions++; seenModels.add(model); }
+      return row;
+    }
+    function credit(day, model, t) {
+      if (day < cutoff) return;
+      const price = estimatedCost(provider, model, t);
+      for (const row of [totals, byProvider[provider], countModel(model)]) {
+        add(row, t); row.costUsd += price;
+      }
+      let d = byDay.get(day);
+      if (!d) { d = { day, agy: 0, claude: 0, codex: 0, total: 0, costUsd: 0 }; byDay.set(day, d); }
+      d[provider] += t.total; d.total += t.total; d.costUsd += price;
+    }
+    const all = emptyTokens();
+    let cost = 0;
+    if (provider === 'claude') {
+      for (const [key, day, model, t] of r.messages || []) {
+        add(all, t);
+        cost += estimatedCost(provider, model, t);
+        if (!seenClaude.has(key)) { seenClaude.add(key); credit(day, model, t); }
+      }
+    } else {
+      for (const bucket of r.buckets) {
+        add(all, bucket);
+        cost += estimatedCost(provider, bucket.model, bucket);
+        credit(bucket.day, bucket.model, bucket);
+      }
+    }
+    r.tokens = all;
+    r.costUsd = cost;
+    delete r.buckets;
+    delete r.messages;
+    if (seenModels.size || r.updatedAt.slice(0, 10) >= cutoff) {
+      if (!seenModels.size) countModel(r.model);
+      totals.sessions++;
+      byProvider[provider].sessions++;
+    }
+  }
+  return { days, totals, byProvider, byModel: [...byModel.values()].sort((a,b) => b.total - a.total),
+    byDay: [...byDay.values()].sort((a,b) => a.day.localeCompare(b.day)) };
+}
+
+async function scan({ days, limit, provider, query }) {
+  const start = performance.now(), warnings = [];
+  const records = await loadRecords(warnings);
+  const generatedAt = new Date().toISOString(), usage = aggregate(records, days, generatedAt);
+  const needle = query.toLowerCase();
+  const sessions = records.filter(r => (provider === 'all' || r.provider === provider) &&
+    (!needle || [r.title, r.cwd, r.project, r.id, r.model].some(s => s.toLowerCase().includes(needle))))
+    .sort((a,b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).slice(0, limit);
+  return { ok: true, generatedAt, hostname: os.hostname(), platform: process.platform,
+    scanMs: Math.round(performance.now() - start), sessions, usage, warnings };
+}
+
+async function preview({ provider, path: file, limit }) {
+  if (!file || !path.isAbsolute(file)) throw new Error('Preview requires an absolute --path.');
+  const stat = fs.statSync(file);
+  if (!stat.isFile()) throw new Error('Preview requires a transcript file.');
+  const messages = [], last = {};
+  let model = '', truncated = false;
+  await readRows(file, stat.size, provider, e => {
+    let role, text, ts = e.timestamp || e.created_at;
+    if (provider === 'agy') {
+      if (e.type === 'USER_INPUT') role = 'user';
+      if (e.type === 'PLANNER_RESPONSE') { role = 'assistant'; model = e.model || model; }
+      if (role) text = messageText(e.content);
+    } else if (provider === 'claude') {
+      if (['user','assistant'].includes(e.type) && !e.isMeta && !e.isSidechain) {
+        role = e.type; text = messageText(e.message?.content); model = e.message?.model || model;
+      }
+    } else {
+      if (e.type === 'turn_context') model = e.payload?.model || model;
+      const msg = uniqueCodexMessage(last, e);
+      if (msg) ({ role, text } = msg);
+    }
+    if (role === 'user') text = cleanPrompt(text || '');
+    if (!role || !text?.trim()) return;
+    if (messages.length === limit) { truncated = true; return false; }
+    messages.push({ role, text: text.trim(), ts: iso(ts), model });
+  }, true);
+  return { ok: true, provider, messages, truncated };
+}
+
+function integer(value, min) {
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < min)
+    throw new Error('Expected a valid integer flag value.');
+  return Number(value);
+}
+async function main([command, ...args]) {
+  const { values } = parseArgs({ args, options: Object.fromEntries(['days','limit','provider','query','path'].map(k => [k, {type:'string'}])) });
+  const provider = values.provider || 'all';
+  if (command === 'preview' && providers.includes(provider)) return preview({ ...values, provider, limit: integer(values.limit ?? '40', 0) });
+  if (command !== 'scan' || !['all', ...providers].includes(provider)) throw new Error('Expected scan or preview with a supported provider.');
+  const days = values.days ?? '30';
+  if (days !== 'all') integer(days, 1);
+  return scan({ days, provider, limit: integer(values.limit ?? '150', 0), query: values.query || '' });
+}
+try { console.log(JSON.stringify(await main(process.argv.slice(2)))); }
+catch (e) { console.log(JSON.stringify({ ok: false, error: e.message })); process.exitCode = 1; }

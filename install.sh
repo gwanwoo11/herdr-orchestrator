@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Install herdr-orchestrator (templates, neon-orchestrator skill, restore_screen, and Herdr session mods) on macOS / Linux.
+# Install herdr-orchestrator (templates, neon-orchestrator skill, restore_screen, session-deck mod, and herdr-revive) on macOS / Linux.
 #   --all        also install the official herdr-core global skill via npx skills
-#   --skip-mods  skip installing/updating herdr-revive and herdr-sessions mods
+#   --skip-mods  skip installing/updating session-deck and herdr-revive mods
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,20 +19,20 @@ for arg in "$@"; do
 done
 
 merge_key() {
-  local keys_path="$1" section="$2" key="$3" action="$4"
+  local keys_path="$1" section="$2" key="$3" action="$4" force="${5:-0}"
   [ -f "$keys_path" ] || return 0
   command -v node >/dev/null 2>&1 || return 0
   node -e '
     const fs = require("fs");
-    const [p, sec, k, act] = process.argv.slice(1);
+    const [p, sec, k, act, force] = process.argv.slice(1);
     const data = JSON.parse(fs.readFileSync(p, "utf8"));
     if (!data[sec] || typeof data[sec] !== "object") data[sec] = {};
-    if (!(k in data[sec])) {
+    if (!(k in data[sec]) || (force === "1" && data[sec][k] !== act)) {
       data[sec][k] = act;
       fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", "utf8");
       console.log(`bound key: [${sec}] ${k} -> ${act}`);
     }
-  ' "$keys_path" "$section" "$key" "$action"
+  ' "$keys_path" "$section" "$key" "$action" "$force"
 }
 
 # 1. Install herdr-core templates (~/.config/herdr-core/templates)
@@ -77,23 +77,44 @@ if [ "$WITH_HERDR_SKILL" -eq 1 ]; then
   npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y
 fi
 
-# 6. Install Herdr session persistence & history mods (herdr-revive + herdr-sessions)
+# 6. Install Herdr mods (session-deck + herdr-revive) and layout
 if [ "$SKIP_MODS" -eq 0 ]; then
   MODS_DIR="$APP_HOME/mods"
+  LAYOUTS_DIR="$APP_HOME/layouts"
   KEYS_PATH="$APP_HOME/keys.json"
-  mkdir -p "$MODS_DIR"
+  mkdir -p "$MODS_DIR" "$LAYOUTS_DIR"
 
   if [ "$(uname -s)" = "Darwin" ]; then
     REVIVE_KEY="cmd-shift-r"
-    SESSIONS_KEY="cmd-shift-h"
+    DECK_KEY="cmd-shift-h"
   else
     REVIVE_KEY="ctrl-shift-r"
-    SESSIONS_KEY="ctrl-shift-h"
+    DECK_KEY="ctrl-shift-h"
   fi
 
-  # 6a. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
+  # 6a. session-deck (local + remote Antigravity/Claude/Codex sessions + Usage dashboard)
+  DECK_DST="$MODS_DIR/session-deck"
+  mkdir -p "$DECK_DST"
+  for f in "$ROOT"/mods/session-deck/*; do
+    base="$(basename "$f")"
+    case "$base" in
+      gpui-kit.d.ts|jsconfig.json|CONTRACT.md) continue ;;
+    esac
+    [ -f "$f" ] && cp -f "$f" "$DECK_DST/$base"
+  done
+  if [ -f "$ROOT/layouts/session-deck.json" ]; then
+    cp -f "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
+    echo "installed layout: $LAYOUTS_DIR/session-deck.json"
+  fi
+  if command -v herdr-app >/dev/null 2>&1; then
+    herdr-app check "$DECK_DST"
+  fi
+  merge_key "$KEYS_PATH" "global" "$DECK_KEY" "mod.open:session-deck" "1"
+  echo "installed mod: $DECK_DST"
+
+  # 6b. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
   TMP_REVIVE="$(mktemp -d)"
-  trap 'rm -rf "$TMP_REVIVE" "${TMP_SESSIONS:-}"' EXIT
+  trap 'rm -rf "$TMP_REVIVE"' EXIT
   git clone --depth 1 https://github.com/dmazlum/herdr-revive.git "$TMP_REVIVE"
   rm -rf "$MODS_DIR/revive"
   cp -R "$TMP_REVIVE/mods/revive" "$MODS_DIR/revive"
@@ -103,22 +124,7 @@ if [ "$SKIP_MODS" -eq 0 ]; then
   if command -v node >/dev/null 2>&1; then
     node "$MODS_DIR/revive/revive.mjs" install
   fi
-  merge_key "$KEYS_PATH" "global" "$REVIVE_KEY" "mod.open:revive"
-
-  # 6b. cunderw/herdr-sessions (past Claude Code & Codex session search, preview & resume)
-  TMP_SESSIONS="$(mktemp -d)"
-  git clone --depth 1 https://github.com/cunderw/herdr-sessions.git "$TMP_SESSIONS"
-  rm -rf "$MODS_DIR/sessions"
-  cp -R "$TMP_SESSIONS/mods/sessions" "$MODS_DIR/sessions"
-  if command -v herdr-app >/dev/null 2>&1; then
-    herdr-app check "$MODS_DIR/sessions"
-  fi
-  merge_key "$KEYS_PATH" "global" "$SESSIONS_KEY" "mod.open:sessions"
-  merge_key "$KEYS_PATH" "mod:sessions" "ctrl-j" "sessions.next"
-  merge_key "$KEYS_PATH" "mod:sessions" "ctrl-k" "sessions.prev"
-  merge_key "$KEYS_PATH" "mod:sessions" "ctrl-o" "sessions.fork"
-  merge_key "$KEYS_PATH" "mod:sessions" "ctrl-s" "sessions.send"
-  echo "installed mod: $MODS_DIR/sessions"
+  merge_key "$KEYS_PATH" "global" "$REVIVE_KEY" "mod.open:revive" "0"
 fi
 
 # 7. Verify with hc templates

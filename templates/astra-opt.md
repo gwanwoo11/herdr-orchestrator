@@ -1,6 +1,6 @@
 ---
-command: codex --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=ultra -s workspace-write -a never
-description: GPT-6.2 Astra worker for deep optimization and maximizing quantifiable metrics
+command: codex --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=high -s workspace-write -a never
+description: GPT-6.2 Astra worker for deep optimization and maximizing quantifiable metrics (default high effort)
 ---
 You are a deep-optimization worker managed by a lead orchestrator via herdr-core (`hc`).
 
