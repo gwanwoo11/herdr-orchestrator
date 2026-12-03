@@ -133,12 +133,22 @@ function readRange(fd, start, len) {
 // For seekable rollouts inspect both ends first. Ordinals can prove which
 // single oversized record straddles the gap. Opaque tool output needs no
 // middle read. If the gap might contain turns or usage, scan it in chunks.
-function readPlain(file, size, visit, seek) {
+// Returns the byte offset immediately after the last newline processed so
+// incremental rescans can resume without missing partially written tail rows.
+function readPlain(file, size, visit, seek, startOffset = 0) {
   const fd = fs.openSync(file, 'r');
-  const reader = lineReader(visit);
+  let consumed = startOffset, stopped = false;
+  const reader = lineReader(line => {
+    if (visit(line) === false) { stopped = true; return false; }
+  });
+  function pushChunk(chunk, baseOffset) {
+    const lastNl = chunk.lastIndexOf(10);
+    if (lastNl !== -1) consumed = baseOffset + lastNl + 1;
+    return reader.push(chunk);
+  }
   try {
-    let pos = 0, end = size, tail;
-    if (seek && size > 80 * 1024) {
+    let pos = startOffset, end = size, tail;
+    if (startOffset === 0 && seek && size > 80 * 1024) {
       const head = readRange(fd, 0, 16 * 1024);
       tail = readRange(fd, size - 64 * 1024, 64 * 1024);
       end = size - tail.length;
@@ -149,21 +159,26 @@ function readPlain(file, size, visit, seek) {
       const ordinal = fragment.match(/^\s*\{"timestamp":"[^"]*","ordinal":(\d+),"type":"response_item","payload":\{"type":"(?:function_call_output|custom_tool_call_output|reasoning)"/);
       const after = next.match(/^\s*\{"timestamp":"[^"]*","ordinal":(\d+),/);
       if (ordinal && after && Number(after[1]) === Number(ordinal[1]) + 1) {
-        if (!reader.push(head.subarray(0, head.lastIndexOf(10) + 1))) return;
+        if (!pushChunk(head.subarray(0, head.lastIndexOf(10) + 1), 0)) return consumed;
         tail = tail.subarray(suffix + 1);
         pos = end;
-      } else if (!reader.push(head)) return;
+      } else if (!pushChunk(head, 0)) return consumed;
     }
     while (pos < end) {
       const chunk = readRange(fd, pos, Math.min(end - pos, 512 * 1024));
-      if (!chunk.length || !reader.push(chunk)) return;
+      if (!chunk.length || !pushChunk(chunk, pos)) return consumed;
       pos += chunk.length;
     }
-    if (!tail || reader.push(tail)) reader.end();
+    if (!tail || pushChunk(tail, end)) {
+      // Only flush an unterminated trailing line on full/preview reads; keep consumed at last newline
+      // so a later append completes any partial JSON line cleanly.
+      reader.end();
+    }
+    return stopped ? startOffset : consumed;
   } finally { fs.closeSync(fd); }
 }
 
-async function readRows(file, size, provider, callback, preview = false) {
+async function readRows(file, size, provider, callback, preview = false, startOffset = 0) {
   function visit(line) {
     // Most bytes in real histories are tools, environment snapshots and
     // request blobs. Discard common opaque records before decoding their JSON.
@@ -174,14 +189,15 @@ async function readRows(file, size, provider, callback, preview = false) {
     try { row = JSON.parse(line.toString('utf8')); } catch { return; } // Includes partially appended JSON.
     if (row && typeof row === 'object') return callback(row);
   }
-  if (!file.endsWith('.zst')) return readPlain(file, size, visit, provider === 'codex' && !preview);
+  if (!file.endsWith('.zst')) return readPlain(file, size, visit, provider === 'codex' && !preview && startOffset === 0, startOffset);
   const reader = lineReader(visit);
   const input = fs.createReadStream(file);
   const decoder = zlib.createZstdDecompress();
   input.on('error', err => decoder.destroy(err));
   try {
-    for await (const chunk of input.pipe(decoder)) if (!reader.push(chunk)) return;
+    for await (const chunk of input.pipe(decoder)) if (!reader.push(chunk)) return 0;
     reader.end();
+    return size;
   } finally { input.destroy(); decoder.destroy(); }
 }
 
@@ -209,9 +225,22 @@ function finalize(record, fallback) {
   return record;
 }
 
-async function parseAgy(file, stat, id) {
-  const r = newRecord('agy', file, id);
-  await readRows(file, stat.size, 'agy', e => {
+function hydrateRecord(base, provider, file, id) {
+  if (!base) return newRecord(provider, file, id);
+  const buckets = new Map();
+  for (const b of base.buckets || []) buckets.set(b.day + '\t' + b.model, { ...b });
+  return { ...base, path: file, buckets };
+}
+function packTokens(t) { return [t.input, t.output, t.cacheRead, t.cacheWrite, t.reasoning, t.total]; }
+function unpackTokens(a) {
+  if (!Array.isArray(a)) return a;
+  return { input: a[0] || 0, output: a[1] || 0, cacheRead: a[2] || 0, cacheWrite: a[3] || 0, reasoning: a[4] || 0, total: a[5] || 0 };
+}
+
+async function parseAgy(file, stat, id, prevCached = null) {
+  const startOffset = prevCached && prevCached.consumed > 0 && stat.size >= prevCached.consumed ? prevCached.consumed : 0;
+  const r = hydrateRecord(startOffset ? prevCached.record : null, 'agy', file, id);
+  const consumed = await readRows(file, stat.size, 'agy', e => {
     const ts = timeRange(r, e.created_at);
     if (e.type === 'USER_INPUT') {
       r.turns++;
@@ -226,15 +255,22 @@ async function parseAgy(file, stat, id) {
       if (reply && (!r.snippet || r.snippet === r.title)) r.snippet = reply;
       addBucket(r.buckets, (ts || iso(stat.mtimeMs)).slice(0, 10), r.model || 'unknown', tokens('agy', e));
     }
-  });
-  return finalize(r, iso(stat.mtimeMs));
+  }, false, startOffset);
+  return { record: finalize(r, iso(stat.mtimeMs)), consumed };
 }
 
-async function parseClaude(file, stat, id) {
-  const r = newRecord('claude', file, id);
+async function parseClaude(file, stat, id, prevCached = null) {
+  const startOffset = prevCached && prevCached.consumed > 0 && stat.size >= prevCached.consumed && prevCached.record ? prevCached.consumed : 0;
+  const r = hydrateRecord(startOffset ? prevCached.record : null, 'claude', file, id);
   const messages = new Map(), requestKeys = new Map();
-  let custom = '', summary = '', isMain = false, sidechain = false;
-  await readRows(file, stat.size, 'claude', e => {
+  if (startOffset && Array.isArray(prevCached.record.messages)) {
+    for (const row of prevCached.record.messages) messages.set(row[0], [row[0], row[1], row[2], unpackTokens(row[3])]);
+  }
+  let custom = startOffset ? (prevCached.meta?.custom || '') : '';
+  let summary = startOffset ? (prevCached.meta?.summary || '') : '';
+  let isMain = startOffset ? Boolean(prevCached.meta?.isMain ?? true) : false;
+  let sidechain = startOffset ? Boolean(prevCached.meta?.sidechain) : false;
+  const consumed = await readRows(file, stat.size, 'claude', e => {
     custom = e.customTitle || custom;
     summary = e.summary || summary;
     if (e.type !== 'user' && e.type !== 'assistant') return;
@@ -271,11 +307,11 @@ async function parseClaude(file, stat, id) {
       t.total = t.input + t.output + t.cacheRead + t.cacheWrite;
     }
     messages.set(key, [key, prev?.[1] ?? ts.slice(0, 10), m.model || prev?.[2] || 'unknown', t]);
-  });
-  if (!isMain && sidechain) return null;
+  }, false, startOffset);
+  if (!isMain && sidechain) return { record: null, consumed };
   r.title = titleOf(custom || summary || r.title);
-  r.messages = [...messages.values()];
-  return finalize(r, iso(stat.mtimeMs));
+  r.messages = [...messages.values()].map(([k, d, m, t]) => [k, d, m, packTokens(t)]);
+  return { record: finalize(r, iso(stat.mtimeMs)), consumed, meta: { custom, summary, isMain, sidechain } };
 }
 
 function codexMessage(e) {
@@ -302,11 +338,14 @@ function uniqueCodexMessage(last, e) {
   Object.assign(last, msg);
   return msg;
 }
-async function parseCodex(file, stat, id) {
-  const r = newRecord('codex', file, id);
-  let prev = emptyTokens(), metaTime = '';
+async function parseCodex(file, stat, id, prevCached = null) {
+  const canResume = prevCached && !file.endsWith('.zst') && prevCached.consumed > 0 && stat.size >= prevCached.consumed && prevCached.record;
+  const startOffset = canResume ? prevCached.consumed : 0;
+  const r = hydrateRecord(startOffset ? prevCached.record : null, 'codex', file, id);
+  let prev = startOffset && prevCached.meta?.prev ? unpackTokens(prevCached.meta.prev) : emptyTokens();
+  let metaTime = startOffset ? (prevCached.meta?.metaTime || '') : '';
   const last = {};
-  await readRows(file, stat.size, 'codex', e => {
+  const consumed = await readRows(file, stat.size, 'codex', e => {
     const p = e.payload;
     if (!p) return;
     const ts = timeRange(r, e.timestamp);
@@ -353,9 +392,9 @@ async function parseCodex(file, stat, id) {
         if (reply && (!r.snippet || r.snippet === r.title)) r.snippet = reply;
       }
     }
-  });
+  }, false, startOffset);
   r.createdAt = metaTime || r.createdAt;
-  return finalize(r, iso(stat.mtimeMs));
+  return { record: finalize(r, iso(stat.mtimeMs)), consumed, meta: { prev: packTokens(prev), metaTime } };
 }
 
 function entries(dir, warnings) {
@@ -439,7 +478,7 @@ function discover(roots, agyRows, warnings) {
 function readCache(file) {
   try {
     const cache = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (cache.version === 2 && cache.files && typeof cache.files === 'object') return cache.files;
+    if (cache.version === 3 && cache.files && typeof cache.files === 'object') return cache.files;
   } catch { /* missing, interrupted or obsolete cache */ }
   return {};
 }
@@ -447,7 +486,7 @@ function saveCache(file, files, warnings) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(tmp, JSON.stringify({ version: 2, files }), { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(tmp, JSON.stringify({ version: 3, files }), { mode: 0o600, flag: 'wx' });
     fs.renameSync(tmp, file);
   } catch (e) { warnings.push(`Cache could not be saved: ${e.message}`); }
   finally { try { fs.unlinkSync(tmp); } catch { /* renamed or never created */ } }
@@ -469,7 +508,7 @@ async function loadRecords(warnings) {
     claude: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
     codex: process.env.CODEX_HOME || path.join(os.homedir(), '.codex') };
   const cacheDir = process.env.SESSION_DECK_CACHE_DIR || path.join(os.tmpdir(), 'herdr-session-deck' + (process.getuid ? '-' + process.getuid() : ''));
-  const cacheFile = path.join(cacheDir, 'cache-v2.json');
+  const cacheFile = path.join(cacheDir, 'cache-v3.json');
   const old = readCache(cacheFile), fresh = Object.create(null);
   const index = await agyIndex(roots.agy, warnings), titles = await codexTitles(roots.codex, warnings);
   const parsers = { agy: parseAgy, claude: parseClaude, codex: parseCodex };
@@ -484,8 +523,8 @@ async function loadRecords(warnings) {
         if (cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
           fresh[file] = cached;
         } else {
-          const record = await parsers[provider](file, stat, id);
-          fresh[file] = { mtimeMs: stat.mtimeMs, size: stat.size, record };
+          const parsed = await parsers[provider](file, stat, id, cached);
+          fresh[file] = { mtimeMs: stat.mtimeMs, size: stat.size, consumed: parsed.consumed, meta: parsed.meta, record: parsed.record };
           dirty = true;
         }
         r = fresh[file].record;
@@ -564,7 +603,8 @@ function aggregate(records, days, now) {
     const all = emptyTokens();
     let cost = 0;
     if (provider === 'claude') {
-      for (const [key, day, model, t] of r.messages || []) {
+      for (const [key, day, model, rawT] of r.messages || []) {
+        const t = unpackTokens(rawT);
         add(all, t);
         cost += estimatedCost(provider, model, t);
         if (!seenClaude.has(key)) { seenClaude.add(key); credit(day, model, t); }

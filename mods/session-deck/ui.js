@@ -95,7 +95,11 @@ export function renderDeck(v, cx, t) {
 
   const machine = v.machine(), mkey = machine ?? "", scan = v.scans[mkey];
   const loading = v.busy();
-  const sessions = scan?.sessions ?? [];
+  const needle = (v.query || "").trim().toLowerCase();
+  const sessions = (scan?.sessions ?? []).filter(s =>
+    (v.provider === "all" || s.provider === v.provider) &&
+    (!needle || [s.title, s.snippet, s.cwd, s.project, s.id, s.model].some(x => (x || "").toLowerCase().includes(needle)))
+  );
 
   // Match Herdr's native Changes/Files panel card frame (rounded 10, bg background, 1px border)
   const root = v_flex().id("session-deck").track_focus(v.handle).on_key_down((e, cx) => v.key(e, cx))

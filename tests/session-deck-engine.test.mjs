@@ -138,7 +138,7 @@ test('head/tail boundary, middle model switches, cache invalidation, partial row
   const r = scan();
   assert.equal(r.usage.byModel.find(m=>m.model === 'gpt-6.2-sol').total, 23);
   assert.equal(r.usage.totals.total, 58);
-  const cache = path.join(root,'cache','cache-v2.json');
+  const cache = path.join(root,'cache','cache-v3.json');
   assert.equal(JSON.parse(fs.readFileSync(cache)).files[f].size, fs.statSync(f).size);
   assert.deepEqual(scan().usage, r.usage);
   fs.appendFileSync(f, encode([count(80,0,20,2,at(0))]) + '{"type":');
