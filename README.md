@@ -1,49 +1,71 @@
 # herdr-orchestrator
 
-Multi-model orchestration, local+remote session browser, usage analytics, and reboot persistence setup for **Herdr (`herdr-app` + `herdr-core`/`hc`)**.
+All-in-one setup for **[Herdr](https://herdr.dev) (`herdr-app` + `herdr-core`/`hc`)**: multi-model agent orchestration, local & remote session browser + usage/quota analytics (`session-deck`), rich document/spreadsheet viewer (`docview`), automatic sub-agent pane tiling, and reboot persistence.
 
 ## What's Included
 
-1. **Multi-Model Orchestration (`hc` templates + `neon-orchestrator` global skill)**
-   - **Lead Orchestrator:** Gemini 4 Neon (human-facing commander & translator via `neon-orchestrator`)
-   - **Implementation Worker (`opus-worker`):** Claude 5.5 Opus (`claude --model opus --permission-mode auto`)
-   - **Optimization Worker (`astra-opt`):** GPT-6.2 Astra (`codex --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=high -s workspace-write -a never`)
-   - **Moonshot Worker (`astra-moonshot`):** GPT-6.2 Astra (`ultra`) in an isolated `git worktree` for breaking plateaus
-   - **Live Pane Rules:** Workers dock on the right side (max 4 panes per tab, overflow into new tabs), with dynamic reasoning effort matched to task complexity.
-2. **`session-deck` Mod (Replaces `session-hub`, Zero Dependencies — Node 20+)**
-   - **Local + Remote Machines (`Auto` / `Local` / SSH machines via `hc`):** Automatically syncs `engine.mjs` to remote machines and lists conversations across machines.
-   - **3 Providers:** **Antigravity (`agy`)**, **Claude Code (`claude`)**, and **Codex (`codex`)** with search, message bubble preview, and one-click **Continue / Split / Fork / Copy ID**.
-   - **Usage Dashboard:** Automatic deduplicated token & estimated cost breakdown by **Provider**, **Model**, and **14-day Daily Activity** (`7d` / `30d` / `All`, current machine or all machines combined).
-   - **Layout (`layouts/session-deck.json`):** Keeps `Files` (`docview`) and `Changes` alongside `Sessions` in the right panel.
-3. **Reboot Persistence**
-   - **`restore_screen = true`** in `herdr-core/config.toml`
-   - **`dmazlum/herdr-revive`** (Windows & macOS): auto-resumes Claude Code, Codex, and Antigravity CLI sessions after reboot/restart + one-key fork.
+### 1. Multi-Model Orchestration (`templates/` + `skills/neon-orchestrator/`)
+- **Lead Orchestrator (`neon-orchestrator` skill):** Human-facing commander and translator (agent-to-agent instructions in English, human summaries in the user's language, dynamic reasoning effort per task).
+- **Worker Templates (`hc templates`):**
+  - `opus-worker`: Claude (`claude --model opus --permission-mode auto`) — structured implementation & integration
+  - `astra-opt`: Codex (`codex --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=high -s workspace-write -a never`) — metric optimization
+  - `astra-moonshot`: Codex (`ultra`) in an isolated `git worktree` — high-risk structural breakthroughs
+  - *(Note: templates default to auto-approval flags for unattended sub-agents; adjust permissions in `templates/*.md` to taste.)*
+- **Automatic Sub-Agent Tiling (`mods/session-deck/tabs.js`):**
+  - Local & remote sub-agents automatically dock with lead on the left and up to 3 workers stacked vertically on the right (4th+ overflow into `Workers N` tabs in a 2×2 grid, max 4 panes/tab).
+  - Self-heals horizontally adopted sub-agents into vertical stacks without interrupting running processes.
+
+### 2. `session-deck` Mod (`mods/session-deck/`, Zero Dependencies — Node 20+)
+- **Local + Remote Machines (`Auto` / `Local` / SSH machines via `hc`):** Supports POSIX (`sh`) and Windows (`node -e` fallback) remote machines with incremental tail scanning (`cache-v3.json`) and smart auto-refresh.
+- **5 Providers:** **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, **pi (`pi`)**, and **OpenCode (`opencode`, SQLite + legacy JSON)** with 0ms in-memory search/filter, conversation bubble preview, and one-click **Continue / Split / Fork / Copy ID**.
+- **Usage & Live Quota Dashboard:**
+  - Live **Remaining Quota** for Antigravity (`/quota`), Claude (`/usage`), and Codex (`rate_limits`).
+  - Deduplicated token & cost breakdowns (using provider-reported cost where available) by **Provider**, **Model**, and **14-day Daily Activity** (`7d` / `30d` / `All`, current machine or all machines combined).
+
+### 3. `docview` Mod (`mods/docview/`, `mods/docview-slots/`, `skills/docview-render/`)
+![docview](docs/docview-preview.png)
+
+- **Documents & Spreadsheets inside Herdr:** Zoomable page viewer with page strip for PDF, Office (`docx`, `pptx`, `xlsx`, `odt`, … via LibreOffice), and Hancom (`hwp`, `hwpx`, `hml` via [rhwp](https://github.com/edwardkim/rhwp)); interactive spreadsheet table grid with sheet tabs & formula bar; images, Markdown, and code preview — across local and remote machines.
+- **Ask Agent:** One click sends the current file, page/cell, rendered page image, and extracted text to the focused terminal.
+- **Agent Skill (`skills/docview-render`):** Lets coding agents render `.pptx`/`.docx`/`.xlsx`/`.hwp`/`.pdf` to page PNGs and text to visually verify documents they create.
+- See [docs/DOCVIEW_RECIPE.md](docs/DOCVIEW_RECIPE.md) for architecture and optional tool notes (LibreOffice, `rhwp`, `poppler-utils` on Linux).
+
+### 4. Unified Layout & Reboot Persistence
+- **`layouts/session-deck.json`:** Combines `Files` (`docview`), `Changes`, and `Sessions` (`session-deck`) in the right panel + auto-docking tab bar.
+- **`restore_screen = true`** in `herdr-core/config.toml`.
+- **`dmazlum/herdr-revive`:** Auto-resumes Claude Code, Codex, pi, and Antigravity sessions after reboot/restart + one-key fork.
 
 ## Install
 
-### Windows (PowerShell)
-```powershell
-.\install.ps1 -All
-```
-
 ### macOS / Linux
 ```bash
+git clone https://github.com/gwanwoo11/herdr-orchestrator
+cd herdr-orchestrator
 ./install.sh --all
 ```
 
+### Windows (PowerShell)
+```powershell
+git clone https://github.com/gwanwoo11/herdr-orchestrator
+cd herdr-orchestrator
+.\install.ps1 -All
+```
+
 > Flags:
-> - `-All` / `--all`: also installs the official `herdr-core` global skill (`npx skills add herdrdev/herdr-core --skill herdr-core -g`)
-> - `-SkipMods` / `--skip-mods`: installs only templates, `restore_screen`, and `neon-orchestrator` skill
+> - `--all` / `-All`: also installs the official `herdr-core` global skill (`npx skills add herdrdev/herdr-core --skill herdr-core -g`)
+> - `--skip-mods` / `-SkipMods`: installs only `hc` templates, `restore_screen`, and skills (ideal for headless Linux servers)
 
 ## Default Keybindings Added
 
-| Action | Windows | macOS |
+| Action | Windows / Linux | macOS |
 |---|---|---|
 | Open Session Deck (Sessions + Usage) | `ctrl-shift-h` | `cmd-shift-h` |
 | Open Revive dialog (resume / fork) | `ctrl-shift-r` | `cmd-shift-r` |
 
-## Testing `session-deck` Engine
+## Testing
 ```sh
-node --test tests/session-deck-engine.test.mjs
-node mods/session-deck/engine.mjs scan --days 30
+node --test tests/*.test.mjs
 ```
+
+## License
+MIT (with `mods/session-deck/tabs.js` under Apache-2.0 — see [LICENSE](LICENSE)).

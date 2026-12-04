@@ -1,6 +1,7 @@
-# Install herdr-orchestrator (templates, neon-orchestrator skill, restore_screen, session-deck mod, and herdr-revive) on Windows.
+# Install herdr-orchestrator (templates, neon-orchestrator + docview-render skills,
+# restore_screen, session-deck + docview + herdr-revive mods, and session-deck layout) on Windows.
 #   -All        also install the official herdr-core global skill via npx skills
-#   -SkipMods   skip installing/updating session-deck and herdr-revive mods
+#   -SkipMods   skip installing/updating Herdr desktop mods and layout
 param(
   [switch]$All,
   [switch]$SkipMods
@@ -43,6 +44,32 @@ function Set-GlobalKey([string]$KeysPath, [string]$Key, [string]$Action, [switch
   }
 }
 
+function Sync-HerdrMod([string]$Name) {
+  $src = Join-Path $root "mods\$Name"
+  $dst = Join-Path $appHome "mods\$Name"
+  New-Item -ItemType Directory -Force -Path $dst | Out-Null
+  Get-ChildItem -LiteralPath $src -File -Recurse | Where-Object {
+    $_.Name -notin 'gpui-kit.d.ts', 'jsconfig.json', 'CONTRACT.md' -and $_.Name -notmatch '^v[0-9]'
+  } | ForEach-Object {
+    $rel = $_.FullName.Substring($src.Length + 1)
+    $target = Join-Path $dst $rel
+    New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+    if (-not (Test-Path -LiteralPath $target) -or (Get-FileHash -LiteralPath $_.FullName).Hash -ne (Get-FileHash -LiteralPath $target).Hash) {
+      Copy-Item -Force -LiteralPath $_.FullName -Destination $target
+      "updated mods\$Name\$rel"
+    }
+  }
+  Get-ChildItem -LiteralPath $dst -File -Recurse | Where-Object {
+    $_.Name -notin 'gpui-kit.d.ts', 'jsconfig.json', 'CONTRACT.md' -and $_.Name -notmatch '^v[0-9]'
+  } | ForEach-Object {
+    $rel = $_.FullName.Substring($dst.Length + 1)
+    if (-not (Test-Path -LiteralPath (Join-Path $src $rel))) {
+      Remove-Item -Force -LiteralPath $_.FullName
+      "removed mods\$Name\$rel"
+    }
+  }
+}
+
 # 1. Install herdr-core templates (%APPDATA%\herdr-core\templates)
 $tplDst = Join-Path $env:APPDATA 'herdr-core\templates'
 New-Item -ItemType Directory -Force -Path $tplDst | Out-Null
@@ -55,72 +82,60 @@ Get-ChildItem -LiteralPath (Join-Path $root 'templates') -Filter '*.md' -File | 
 # 2. Enable restore_screen = true in %APPDATA%\herdr-core\config.toml
 Ensure-RestoreScreen (Join-Path $env:APPDATA 'herdr-core\config.toml')
 
-# 3. Install global skill (~/.agents/skills/neon-orchestrator)
-$agentsSkills = Join-Path $HOME '.agents\skills'
-$skillDst = Join-Path $agentsSkills 'neon-orchestrator'
-New-Item -ItemType Directory -Force -Path $agentsSkills | Out-Null
-if (Test-Path -LiteralPath $skillDst) {
-  Remove-Item -Recurse -Force -LiteralPath $skillDst
-}
-Copy-Item -Recurse -LiteralPath (Join-Path $root 'skills\neon-orchestrator') -Destination $skillDst
-"installed skill: $skillDst"
-
-# 4. Link into Antigravity global skills (~/.gemini/config/skills/neon-orchestrator)
+# 3. Install global skills (~/.agents/skills/*) and junction-link into Antigravity (~/.gemini/config/skills/*)
+$agentsSkills = if ($env:AGENTS_SKILLS_DIR) { $env:AGENTS_SKILLS_DIR } else { Join-Path $HOME '.agents\skills' }
 $agySkills = Join-Path $HOME '.gemini\config\skills'
-New-Item -ItemType Directory -Force -Path $agySkills | Out-Null
-$linkPath = Join-Path $agySkills 'neon-orchestrator'
-if (Test-Path -LiteralPath $linkPath) {
-  $item = Get-Item -LiteralPath $linkPath -Force
-  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-    cmd /c rmdir "$linkPath" | Out-Null
-  } else {
-    Remove-Item -Recurse -Force -LiteralPath $linkPath
+New-Item -ItemType Directory -Force -Path $agentsSkills, $agySkills | Out-Null
+foreach ($skill in 'neon-orchestrator', 'docview-render') {
+  $skillSrc = Join-Path $root "skills\$skill"
+  if (-not (Test-Path -LiteralPath $skillSrc)) { continue }
+  $skillDst = Join-Path $agentsSkills $skill
+  if (Test-Path -LiteralPath $skillDst) { Remove-Item -Recurse -Force -LiteralPath $skillDst }
+  Copy-Item -Recurse -LiteralPath $skillSrc -Destination $skillDst
+  $linkPath = Join-Path $agySkills $skill
+  if (Test-Path -LiteralPath $linkPath) {
+    $item = Get-Item -LiteralPath $linkPath -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir "$linkPath" | Out-Null }
+    else { Remove-Item -Recurse -Force -LiteralPath $linkPath }
   }
+  New-Item -ItemType Junction -Path $linkPath -Target $skillDst | Out-Null
+  "installed skill: $skillDst (linked in $linkPath)"
 }
-New-Item -ItemType Junction -Path $linkPath -Target $skillDst | Out-Null
-"linked antigravity skill: $linkPath -> $skillDst"
 
-# 5. Optionally install official herdr-core skill globally
+# 4. Optionally install official herdr-core skill globally
 if ($All) {
   npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y
 }
 
-# 6. Install Herdr mods (session-deck + herdr-revive) and layout
+# 5. Install Herdr mods (session-deck + docview + docview-slots + herdr-revive) and layout
 if (-not $SkipMods) {
   $modsDir = Join-Path $appHome 'mods'
   $layoutsDir = Join-Path $appHome 'layouts'
   $keysPath = Join-Path $appHome 'keys.json'
   New-Item -ItemType Directory -Force -Path $modsDir, $layoutsDir | Out-Null
 
-  # 6a. session-deck (local + remote Antigravity/Claude/Codex sessions + Usage dashboard)
-  $deckSrc = Join-Path $root 'mods\session-deck'
-  $deckDst = Join-Path $modsDir 'session-deck'
-  New-Item -ItemType Directory -Force -Path $deckDst | Out-Null
-  Get-ChildItem -LiteralPath $deckSrc -File | Where-Object { $_.Name -notin 'gpui-kit.d.ts', 'jsconfig.json', 'CONTRACT.md' } | ForEach-Object {
-    Copy-Item -Force -LiteralPath $_.FullName -Destination (Join-Path $deckDst $_.Name)
+  # 5a. session-deck + docview + docview-slots
+  foreach ($mod in 'session-deck', 'docview', 'docview-slots') {
+    Sync-HerdrMod $mod
   }
   $layoutSrc = Join-Path $root 'layouts\session-deck.json'
   if (Test-Path -LiteralPath $layoutSrc) {
     $layoutDst = Join-Path $layoutsDir 'session-deck.json'
-    if (Test-Path -LiteralPath (Join-Path $modsDir 'docview')) {
-      Copy-Item -Force -LiteralPath $layoutSrc -Destination $layoutDst
-    } else {
-      $rawLayout = (Get-Content -LiteralPath $layoutSrc -Raw) -replace '"mod":\s*"docview"', '"mod": "files"'
-      [System.IO.File]::WriteAllText($layoutDst, $rawLayout, (New-Object System.Text.UTF8Encoding($false)))
-    }
+    Copy-Item -Force -LiteralPath $layoutSrc -Destination $layoutDst
     "installed layout: $layoutDst"
   }
   if (Get-Command herdr-app -ErrorAction SilentlyContinue) {
-    herdr-app check $deckDst
+    herdr-app check (Join-Path $modsDir 'session-deck')
+    herdr-app check (Join-Path $modsDir 'docview')
     try {
       herdr-app do layout.switch --name session-deck 2>$null | Out-Null
       if ($LASTEXITCODE -eq 0) { "activated layout: session-deck" }
     } catch {}
   }
   Set-GlobalKey $keysPath 'ctrl-shift-h' 'mod.open:session-deck' -Force
-  "installed mod: $deckDst"
+  "installed mods: session-deck, docview, docview-slots"
 
-  # 6b. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
+  # 5b. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
   $reviveDst = Join-Path $modsDir 'revive'
   $tmpRevive = Join-Path $env:TEMP ("herdr-revive-" + [guid]::NewGuid().ToString('N'))
   try {
@@ -137,7 +152,7 @@ if (-not $SkipMods) {
   }
 }
 
-# 7. Verify with hc templates
+# 6. Verify with hc templates
 if (Get-Command hc -ErrorAction SilentlyContinue) {
   ""
   "Verifying with: hc templates"

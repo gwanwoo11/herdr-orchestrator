@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Install herdr-orchestrator (templates, neon-orchestrator skill, restore_screen, session-deck mod, and herdr-revive) on macOS / Linux.
+# Install herdr-orchestrator (templates, neon-orchestrator + docview-render skills,
+# restore_screen, session-deck + docview + herdr-revive mods, and session-deck layout) on macOS / Linux.
 #   --all        also install the official herdr-core global skill via npx skills
-#   --skip-mods  skip installing/updating session-deck and herdr-revive mods
+#   --skip-mods  skip installing/updating Herdr desktop mods and layout (useful on headless servers)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +36,20 @@ merge_key() {
   ' "$keys_path" "$section" "$key" "$action" "$force"
 }
 
+sync_mod() {
+  local name="$1"
+  local src="$ROOT/mods/$name"
+  local dst="$APP_HOME/mods/$name"
+  mkdir -p "$dst"
+  (cd "$src" && find . -type f ! -name gpui-kit.d.ts ! -name jsconfig.json ! -name CONTRACT.md ! -name 'v[0-9]*') | while IFS= read -r f; do
+    mkdir -p "$(dirname "$dst/$f")"
+    cmp -s "$src/$f" "$dst/$f" || { cp -f "$src/$f" "$dst/$f"; echo "updated mods/$name/${f#./}"; }
+  done
+  (cd "$dst" && find . -type f ! -name gpui-kit.d.ts ! -name jsconfig.json ! -name CONTRACT.md ! -name 'v[0-9]*') | while IFS= read -r f; do
+    [ -e "$src/$f" ] || { rm -f "$dst/$f"; echo "removed mods/$name/${f#./}"; }
+  done
+}
+
 # 1. Install herdr-core templates (~/.config/herdr-core/templates)
 TPL_DST="$CORE_CONFIG_DIR/templates"
 mkdir -p "$TPL_DST"
@@ -58,26 +73,27 @@ else
   echo "created: $CORE_CFG (restore_screen = true)"
 fi
 
-# 3. Install global skill (~/.agents/skills/neon-orchestrator)
-AGENTS_SKILLS="$HOME/.agents/skills"
-SKILL_DST="$AGENTS_SKILLS/neon-orchestrator"
-mkdir -p "$AGENTS_SKILLS"
-rm -rf "$SKILL_DST"
-cp -R "$ROOT/skills/neon-orchestrator" "$SKILL_DST"
-echo "installed skill: $SKILL_DST"
-
-# 4. Link into Antigravity global skills (~/.gemini/config/skills/neon-orchestrator)
+# 3. Install global skills (~/.agents/skills/*) and link into Antigravity (~/.gemini/config/skills/*)
+AGENTS_SKILLS="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
 AGY_SKILLS="$HOME/.gemini/config/skills"
-mkdir -p "$AGY_SKILLS"
-ln -sfn "$SKILL_DST" "$AGY_SKILLS/neon-orchestrator"
-echo "linked antigravity skill: $AGY_SKILLS/neon-orchestrator -> $SKILL_DST"
+mkdir -p "$AGENTS_SKILLS" "$AGY_SKILLS"
+for skill in neon-orchestrator docview-render; do
+  [ -d "$ROOT/skills/$skill" ] || continue
+  rm -rf "$AGENTS_SKILLS/$skill"
+  cp -R "$ROOT/skills/$skill" "$AGENTS_SKILLS/$skill"
+  if [ -f "$AGENTS_SKILLS/$skill/scripts/render.sh" ]; then
+    chmod +x "$AGENTS_SKILLS/$skill/scripts/render.sh"
+  fi
+  ln -sfn "$AGENTS_SKILLS/$skill" "$AGY_SKILLS/$skill"
+  echo "installed skill: $AGENTS_SKILLS/$skill (linked in $AGY_SKILLS/$skill)"
+done
 
-# 5. Optionally install official herdr-core skill globally
+# 4. Optionally install official herdr-core skill globally
 if [ "$WITH_HERDR_SKILL" -eq 1 ]; then
   npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y
 fi
 
-# 6. Install Herdr mods (session-deck + herdr-revive) and layout
+# 5. Install Herdr mods (session-deck + docview + docview-slots + herdr-revive) and layout
 if [ "$SKIP_MODS" -eq 0 ]; then
   MODS_DIR="$APP_HOME/mods"
   LAYOUTS_DIR="$APP_HOME/layouts"
@@ -92,36 +108,27 @@ if [ "$SKIP_MODS" -eq 0 ]; then
     DECK_KEY="ctrl-shift-h"
   fi
 
-  # 6a. session-deck (local + remote Antigravity/Claude/Codex sessions + Usage dashboard)
-  DECK_DST="$MODS_DIR/session-deck"
-  mkdir -p "$DECK_DST"
-  for f in "$ROOT"/mods/session-deck/*; do
-    base="$(basename "$f")"
-    case "$base" in
-      gpui-kit.d.ts|jsconfig.json|CONTRACT.md) continue ;;
-    esac
-    [ -f "$f" ] && cp -f "$f" "$DECK_DST/$base"
+  # 5a. session-deck + docview + docview-slots
+  for mod in session-deck docview docview-slots; do
+    sync_mod "$mod"
   done
   if [ -f "$ROOT/layouts/session-deck.json" ]; then
-    if [ -d "$MODS_DIR/docview" ]; then
-      cp -f "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
-    else
-      sed 's/"mod": "docview"/"mod": "files"/g' "$ROOT/layouts/session-deck.json" > "$LAYOUTS_DIR/session-deck.json"
-    fi
+    cp -f "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
     echo "installed layout: $LAYOUTS_DIR/session-deck.json"
   fi
   if command -v herdr-app >/dev/null 2>&1; then
-    herdr-app check "$DECK_DST"
+    herdr-app check "$MODS_DIR/session-deck"
+    herdr-app check "$MODS_DIR/docview"
     if herdr-app do layout.switch --name session-deck >/dev/null 2>&1; then
       echo "activated layout: session-deck"
     else
-      echo "tip: open Herdr and switch layout to 'session-deck' (command palette -> Switch Layout) to enable auto-docking"
+      echo "tip: open Herdr and switch layout to 'session-deck' to enable auto-docking + docview + session-deck"
     fi
   fi
   merge_key "$KEYS_PATH" "global" "$DECK_KEY" "mod.open:session-deck" "1"
-  echo "installed mod: $DECK_DST"
+  echo "installed mods: session-deck, docview, docview-slots"
 
-  # 6b. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
+  # 5b. dmazlum/herdr-revive (auto-resume agents after reboot + fork)
   TMP_REVIVE="$(mktemp -d)"
   trap 'rm -rf "$TMP_REVIVE"' EXIT
   git clone --depth 1 https://github.com/dmazlum/herdr-revive.git "$TMP_REVIVE"
@@ -136,7 +143,7 @@ if [ "$SKIP_MODS" -eq 0 ]; then
   merge_key "$KEYS_PATH" "global" "$REVIVE_KEY" "mod.open:revive" "0"
 fi
 
-# 7. Verify with hc templates
+# 6. Verify with hc templates
 if command -v hc >/dev/null 2>&1; then
   echo ""
   echo "Verifying with: hc templates"
