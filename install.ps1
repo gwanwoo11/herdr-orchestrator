@@ -1,7 +1,13 @@
-# Install herdr-orchestrator (templates, neon-orchestrator + docview-render skills,
-# restore_screen, session-deck + docview + herdr-revive mods, and session-deck layout) on Windows.
-#   -All        also install the official herdr-core global skill via npx skills
+# All-in-one installer for herdr-orchestrator on Windows:
+#   - hc worker templates (opus-worker, astra-opt, astra-moonshot, neon-worker)
+#   - restore_screen = true in %APPDATA%\herdr-core\config.toml
+#   - official herdr-core skill (from herdrdev/herdr-core, with offline fallback)
+#   - herdr-orchestrator (model-agnostic: Claude Opus / Gemini Neon / Codex) + docview-render skills
+#   - auto-linked into ~/.agents/skills, ~/.claude/skills, ~/.codex/skills, ~/.gemini/config/skills
+#   - Herdr mods (session-deck + docview + docview-slots + herdr-revive) + session-deck layout
+# Options:
 #   -SkipMods   skip installing/updating Herdr desktop mods and layout
+#   -All        kept for backwards compatibility (herdr-core skill is now installed by default)
 param(
   [switch]$All,
   [switch]$SkipMods
@@ -24,6 +30,16 @@ function Ensure-RestoreScreen([string]$ConfigPath) {
   } else {
     [System.IO.File]::WriteAllText($ConfigPath, "restore_screen = true`n", (New-Object System.Text.UTF8Encoding($false)))
     "created: $ConfigPath (restore_screen = true)"
+  }
+}
+
+function Remove-DirOrLink([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  $item = Get-Item -LiteralPath $Path -Force
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    cmd /c rmdir "$Path" | Out-Null
+  } else {
+    Remove-Item -Recurse -Force -LiteralPath $Path
   }
 }
 
@@ -82,29 +98,54 @@ Get-ChildItem -LiteralPath (Join-Path $root 'templates') -Filter '*.md' -File | 
 # 2. Enable restore_screen = true in %APPDATA%\herdr-core\config.toml
 Ensure-RestoreScreen (Join-Path $env:APPDATA 'herdr-core\config.toml')
 
-# 3. Install global skills (~/.agents/skills/*) and junction-link into Antigravity (~/.gemini/config/skills/*)
+# 3. Install official herdr-core skill (from herdrdev/herdr-core, offline fallback to bundled copy)
 $agentsSkills = if ($env:AGENTS_SKILLS_DIR) { $env:AGENTS_SKILLS_DIR } else { Join-Path $HOME '.agents\skills' }
-$agySkills = Join-Path $HOME '.gemini\config\skills'
-New-Item -ItemType Directory -Force -Path $agentsSkills, $agySkills | Out-Null
-foreach ($skill in 'neon-orchestrator', 'docview-render') {
+New-Item -ItemType Directory -Force -Path $agentsSkills | Out-Null
+if (Get-Command npx -ErrorAction SilentlyContinue) {
+  try {
+    npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y 2>$null | Out-Null
+    if (Test-Path -LiteralPath (Join-Path $agentsSkills 'herdr-core\SKILL.md')) {
+      "installed official skill: herdrdev/herdr-core -> $(Join-Path $agentsSkills 'herdr-core')"
+    }
+  } catch {}
+}
+if (-not (Test-Path -LiteralPath (Join-Path $agentsSkills 'herdr-core\SKILL.md')) -and (Test-Path -LiteralPath (Join-Path $root 'skills\herdr-core'))) {
+  Remove-DirOrLink (Join-Path $agentsSkills 'herdr-core')
+  Copy-Item -Recurse -LiteralPath (Join-Path $root 'skills\herdr-core') -Destination (Join-Path $agentsSkills 'herdr-core')
+  "installed bundled skill: $(Join-Path $agentsSkills 'herdr-core')"
+}
+
+# 4. Install herdr-orchestrator + docview-render skills and junction-link ALL 3 skills into every agent CLI
+#    (~/.agents/skills, ~/.claude/skills, ~/.codex/skills, ~/.gemini/config/skills)
+$skillTargets = @(
+  (Join-Path $HOME '.claude\skills'),
+  (Join-Path $HOME '.codex\skills'),
+  (Join-Path $HOME '.gemini\config\skills')
+)
+foreach ($dir in $skillTargets) {
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Remove-DirOrLink (Join-Path $dir 'neon-orchestrator')
+}
+Remove-DirOrLink (Join-Path $agentsSkills 'neon-orchestrator')
+
+foreach ($skill in 'herdr-orchestrator', 'docview-render') {
   $skillSrc = Join-Path $root "skills\$skill"
   if (-not (Test-Path -LiteralPath $skillSrc)) { continue }
   $skillDst = Join-Path $agentsSkills $skill
-  if (Test-Path -LiteralPath $skillDst) { Remove-Item -Recurse -Force -LiteralPath $skillDst }
+  Remove-DirOrLink $skillDst
   Copy-Item -Recurse -LiteralPath $skillSrc -Destination $skillDst
-  $linkPath = Join-Path $agySkills $skill
-  if (Test-Path -LiteralPath $linkPath) {
-    $item = Get-Item -LiteralPath $linkPath -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir "$linkPath" | Out-Null }
-    else { Remove-Item -Recurse -Force -LiteralPath $linkPath }
-  }
-  New-Item -ItemType Junction -Path $linkPath -Target $skillDst | Out-Null
-  "installed skill: $skillDst (linked in $linkPath)"
+  "installed skill: $skillDst"
 }
 
-# 4. Optionally install official herdr-core skill globally
-if ($All) {
-  npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y
+foreach ($skill in 'herdr-core', 'herdr-orchestrator', 'docview-render') {
+  $skillDst = Join-Path $agentsSkills $skill
+  if (-not (Test-Path -LiteralPath $skillDst)) { continue }
+  foreach ($dir in $skillTargets) {
+    $linkPath = Join-Path $dir $skill
+    Remove-DirOrLink $linkPath
+    New-Item -ItemType Junction -Path $linkPath -Target $skillDst | Out-Null
+  }
+  "linked skill '$skill' -> claude, codex, antigravity"
 }
 
 # 5. Install Herdr mods (session-deck + docview + docview-slots + herdr-revive) and layout

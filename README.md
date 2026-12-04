@@ -4,12 +4,13 @@ All-in-one setup for **[Herdr](https://herdr.dev) (`herdr-app` + `herdr-core`/`h
 
 ## What's Included
 
-### 1. Multi-Model Orchestration (`templates/` + `skills/neon-orchestrator/`)
-- **Lead Orchestrator (`neon-orchestrator` skill):** Human-facing commander and translator (agent-to-agent instructions in English, human summaries in the user's language, dynamic reasoning effort per task).
+### 1. Multi-Model Orchestration (`templates/` + `skills/herdr-orchestrator/` + `skills/herdr-core/`)
+- **Any Lead Orchestrator (`herdr-orchestrator` + official `herdr-core` skill):** Start with **Claude Opus (`claude`)**, **Gemini Neon (`agy`)**, or **Codex (`codex`)** — all skills are automatically installed and linked into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`.
 - **Worker Templates (`hc templates`):**
   - `opus-worker`: Claude (`claude --model opus --permission-mode auto`) — structured implementation & integration
   - `astra-opt`: Codex (`codex --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=high -s workspace-write -a never`) — metric optimization
   - `astra-moonshot`: Codex (`ultra`) in an isolated `git worktree` — high-risk structural breakthroughs
+  - `neon-worker`: Antigravity (`agy --mode auto`) — broad synthesis, UI/multimodal tasks, parallel implementation
   - *(Note: templates default to auto-approval flags for unattended sub-agents; adjust permissions in `templates/*.md` to taste.)*
 - **Automatic Sub-Agent Tiling (`mods/session-deck/tabs.js`):**
   - Local & remote sub-agents automatically dock with lead on the left and up to 3 workers stacked vertically on the right (4th+ overflow into `Workers N` tabs in a 2×2 grid, max 4 panes/tab).
@@ -37,23 +38,27 @@ All-in-one setup for **[Herdr](https://herdr.dev) (`herdr-app` + `herdr-core`/`h
 
 ## Install
 
+One command installs everything by default — `hc` worker templates, `restore_screen = true`, the official `herdr-core` skill (`herdrdev/herdr-core`), `herdr-orchestrator` + `docview-render` skills (auto-linked into Claude Code, Codex, Antigravity, and `~/.agents/skills`), `session-deck` + `docview` + `herdr-revive` mods, keybindings, and activates the `session-deck` layout:
+
 ### macOS / Linux
 ```bash
 git clone https://github.com/gwanwoo11/herdr-orchestrator
 cd herdr-orchestrator
-./install.sh --all
+./install.sh
 ```
 
 ### Windows (PowerShell)
 ```powershell
 git clone https://github.com/gwanwoo11/herdr-orchestrator
 cd herdr-orchestrator
-.\install.ps1 -All
+.\install.ps1
 ```
 
-> Flags:
-> - `--all` / `-All`: also installs the official `herdr-core` global skill (`npx skills add herdrdev/herdr-core --skill herdr-core -g`)
-> - `--skip-mods` / `-SkipMods`: installs only `hc` templates, `restore_screen`, and skills (ideal for headless Linux servers)
+> Headless remote Linux server (no desktop `herdr-app`):
+> ```bash
+> ./install.sh --skip-mods
+> ```
+> Installs only `hc` templates, `restore_screen = true`, and all global skills (`herdr-core`, `herdr-orchestrator`, `docview-render`) across Claude, Codex, Antigravity, and `~/.agents/skills`.
 
 ## Default Keybindings Added
 

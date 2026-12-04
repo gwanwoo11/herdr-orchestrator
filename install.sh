@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# Install herdr-orchestrator (templates, neon-orchestrator + docview-render skills,
-# restore_screen, session-deck + docview + herdr-revive mods, and session-deck layout) on macOS / Linux.
-#   --all        also install the official herdr-core global skill via npx skills
-#   --skip-mods  skip installing/updating Herdr desktop mods and layout (useful on headless servers)
+# All-in-one installer for herdr-orchestrator on macOS / Linux:
+#   - hc worker templates (opus-worker, astra-opt, astra-moonshot, neon-worker)
+#   - restore_screen = true in herdr-core/config.toml
+#   - official herdr-core skill (from herdrdev/herdr-core, with offline fallback)
+#   - herdr-orchestrator (model-agnostic: Claude Opus / Gemini Neon / Codex) + docview-render skills
+#   - auto-linked into ~/.agents/skills, ~/.claude/skills, ~/.codex/skills, ~/.gemini/config/skills
+#   - Herdr mods (session-deck + docview + docview-slots + herdr-revive) + session-deck layout
+# Options:
+#   --skip-mods  skip installing/updating Herdr desktop mods and layout (ideal for headless servers)
+#   --all        kept for backwards compatibility (herdr-core skill is now installed by default)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 CORE_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-core"
 
-WITH_HERDR_SKILL=0
 SKIP_MODS=0
 for arg in "$@"; do
   case "$arg" in
-    --all) WITH_HERDR_SKILL=1 ;;
+    --all) ;; # now enabled by default
     --skip-mods) SKIP_MODS=1 ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
@@ -73,25 +78,48 @@ else
   echo "created: $CORE_CFG (restore_screen = true)"
 fi
 
-# 3. Install global skills (~/.agents/skills/*) and link into Antigravity (~/.gemini/config/skills/*)
+# 3. Install official herdr-core skill (from herdrdev/herdr-core, offline fallback to bundled copy)
 AGENTS_SKILLS="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
-AGY_SKILLS="$HOME/.gemini/config/skills"
-mkdir -p "$AGENTS_SKILLS" "$AGY_SKILLS"
-for skill in neon-orchestrator docview-render; do
+mkdir -p "$AGENTS_SKILLS"
+if command -v npx >/dev/null 2>&1; then
+  if npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y >/dev/null 2>&1 && [ -f "$AGENTS_SKILLS/herdr-core/SKILL.md" ]; then
+    echo "installed official skill: herdrdev/herdr-core -> $AGENTS_SKILLS/herdr-core"
+  fi
+fi
+if [ ! -f "$AGENTS_SKILLS/herdr-core/SKILL.md" ] && [ -d "$ROOT/skills/herdr-core" ]; then
+  rm -rf "$AGENTS_SKILLS/herdr-core"
+  cp -R "$ROOT/skills/herdr-core" "$AGENTS_SKILLS/herdr-core"
+  echo "installed bundled skill: $AGENTS_SKILLS/herdr-core"
+fi
+
+# 4. Install herdr-orchestrator + docview-render skills and link ALL 3 skills into every agent CLI
+#    (~/.agents/skills, ~/.claude/skills, ~/.codex/skills, ~/.gemini/config/skills)
+SKILL_TARGETS=("$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills")
+for dir in "${SKILL_TARGETS[@]}"; do
+  mkdir -p "$dir"
+  # Clean up superseded neon-orchestrator name to prevent duplicate skill instructions
+  rm -rf "$dir/neon-orchestrator"
+done
+rm -rf "$AGENTS_SKILLS/neon-orchestrator"
+
+for skill in herdr-orchestrator docview-render; do
   [ -d "$ROOT/skills/$skill" ] || continue
   rm -rf "$AGENTS_SKILLS/$skill"
   cp -R "$ROOT/skills/$skill" "$AGENTS_SKILLS/$skill"
   if [ -f "$AGENTS_SKILLS/$skill/scripts/render.sh" ]; then
     chmod +x "$AGENTS_SKILLS/$skill/scripts/render.sh"
   fi
-  ln -sfn "$AGENTS_SKILLS/$skill" "$AGY_SKILLS/$skill"
-  echo "installed skill: $AGENTS_SKILLS/$skill (linked in $AGY_SKILLS/$skill)"
+  echo "installed skill: $AGENTS_SKILLS/$skill"
 done
 
-# 4. Optionally install official herdr-core skill globally
-if [ "$WITH_HERDR_SKILL" -eq 1 ]; then
-  npx -y skills add herdrdev/herdr-core --skill herdr-core -g -y
-fi
+for skill in herdr-core herdr-orchestrator docview-render; do
+  [ -d "$AGENTS_SKILLS/$skill" ] || continue
+  for dir in "${SKILL_TARGETS[@]}"; do
+    rm -rf "$dir/$skill"
+    ln -sfn "$AGENTS_SKILLS/$skill" "$dir/$skill"
+  done
+  echo "linked skill '$skill' -> claude, codex, antigravity"
+done
 
 # 5. Install Herdr mods (session-deck + docview + docview-slots + herdr-revive) and layout
 if [ "$SKIP_MODS" -eq 0 ]; then
