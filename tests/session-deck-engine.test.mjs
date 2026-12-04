@@ -15,7 +15,11 @@ function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-deck-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, AGY_HOME: path.join(root, 'agy'), CLAUDE_CONFIG_DIR: path.join(root, 'claude'),
-    CODEX_HOME: path.join(root, 'codex'), SESSION_DECK_CACHE_DIR: path.join(root, 'cache') };
+    CODEX_HOME: path.join(root, 'codex'), PI_CODING_AGENT_DIR: path.join(root, 'pi'),
+    PI_CODING_AGENT_SESSION_DIR: path.join(root, 'pi', 'sessions'),
+    OPENCODE_DATA: path.join(root, 'opencode'), OPENCODE_DB: path.join(root, 'opencode', 'opencode.db'),
+    XDG_DATA_HOME: path.join(root, 'xdg'), LOCALAPPDATA: path.join(root, 'localappdata'),
+    APPDATA: path.join(root, 'appdata'), SESSION_DECK_CACHE_DIR: path.join(root, 'cache') };
   function write(relative, rows) {
     const file = path.join(root, relative);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -176,4 +180,113 @@ test('compressed rollouts share scan and preview behavior when the runtime suppl
     meta('compressed'), context('o3'), code('event_msg',{type:'user_message',message:'compressed prompt'}),count(50,10,5,0,at(0))]))));
   assert.equal(run('scan').usage.byProvider.codex.total,55);
   assert.equal(run('preview','--provider','codex','--path',file).messages[0].text,'compressed prompt');
+});
+
+test('pi JSONL sessions parse usage, reported cost, incremental appends and preview', t => {
+  const { write, run } = fixture(t);
+  const file = write('pi/sessions/--work-app--/2026-12-04_pi1.jsonl', [
+    { type: 'session', id: 'pi-sess-1', version: 3, timestamp: at(-1), cwd: '/work/app' },
+    { type: 'model_change', provider: 'anthropic', modelId: 'claude-sonnet-4-5', timestamp: at(-1) },
+    { type: 'message', timestamp: at(-1), message: { role: 'user', content: [{ type: 'text', text: 'Refactor router' }] } },
+    { type: 'message', timestamp: at(-1), message: { role: 'assistant', model: 'claude-sonnet-4-5',
+      content: [{ type: 'text', text: 'Inspecting router.ts now.' }],
+      usage: { input: 1000, output: 200, cacheRead: 300, cacheWrite: 500, totalTokens: 2000, cost: { total: 0.042 } } } },
+    { type: 'message', timestamp: at(-1), message: { role: 'toolResult', content: [{ type: 'text', text: 'ignored tool result' }] } },
+  ]);
+  const r1 = run('scan', '--days', '7');
+  assert.equal(r1.usage.byProvider.pi.sessions, 1);
+  assert.equal(r1.usage.byProvider.pi.total, 2000);
+  assert.equal(r1.usage.byProvider.pi.cacheRead, 300);
+  assert.ok(Math.abs(r1.usage.byProvider.pi.costUsd - 0.042) < 1e-12);
+  const s = r1.sessions.find(x => x.provider === 'pi');
+  assert.equal(s.id, 'pi-sess-1');
+  assert.equal(s.title, 'Refactor router');
+  assert.equal(s.snippet, 'Inspecting router.ts now.');
+  assert.equal(s.project, 'app');
+  assert.equal(s.canFork, true);
+
+  // Incremental append with custom session_info title
+  fs.appendFileSync(file, encode([
+    { type: 'session_info', name: 'Router Cleanup' },
+    { type: 'message', timestamp: at(0), message: { role: 'assistant', model: 'deepseek-r1',
+      content: [{ type: 'text', text: 'Done!' }],
+      usage: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 600, cost: { total: 0.008 } } } },
+  ]));
+  const r2 = run('scan', '--days', '7', '--provider', 'pi');
+  assert.equal(r2.sessions[0].title, 'Router Cleanup');
+  assert.equal(r2.usage.byProvider.pi.total, 2600);
+  assert.ok(Math.abs(r2.usage.byProvider.pi.costUsd - 0.05) < 1e-12);
+  assert.equal(r2.usage.byDay.find(d => d.day === day(0)).pi, 600);
+
+  const prev = run('preview', '--provider', 'pi', '--path', file, '--limit', '10');
+  assert.deepEqual(prev.messages.map(m => [m.role, m.text]), [
+    ['user', 'Refactor router'],
+    ['assistant', 'Inspecting router.ts now.'],
+    ['assistant', 'Done!'],
+  ]);
+});
+
+test('OpenCode SQLite and legacy JSON aggregate usage, roll up sub-agents and support preview', async t => {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); } catch { t.skip('node:sqlite unavailable'); return; }
+  const { env, write, run } = fixture(t);
+  fs.mkdirSync(env.OPENCODE_DATA, { recursive: true });
+  const db = new DatabaseSync(env.OPENCODE_DB);
+  db.exec(`
+    CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+    CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+  `);
+  const t0 = Date.parse(at(-1)), t1 = Date.parse(at(0));
+  const insS = db.prepare('INSERT INTO session VALUES(?,?,?,?,?,?)');
+  const insM = db.prepare('INSERT INTO message VALUES(?,?,?,?)');
+  const insP = db.prepare('INSERT INTO part VALUES(?,?,?,?,?)');
+  insS.run('ses_main', null, 'Fix auth bug', '/work/web', t0, t1);
+  insS.run('ses_sub', 'ses_main', 'Subtask', '/work/web', t0, t1);
+  insM.run('m1', 'ses_main', t0, JSON.stringify({ role: 'user', time: { created: t0 } }));
+  insM.run('m2', 'ses_main', t1, JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4-5', providerID: 'anthropic',
+    cost: 0.03, time: { created: t1, completed: t1 },
+    tokens: { input: 800, output: 150, reasoning: 50, cache: { read: 200, write: 100 }, total: 1300 } }));
+  insM.run('m3', 'ses_sub', t1, JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4-5', providerID: 'anthropic',
+    cost: 0.01, time: { created: t1, completed: t1 },
+    tokens: { input: 200, output: 100, reasoning: 0, cache: { read: 0, write: 0 }, total: 300 } }));
+  insP.run('p1', 'm1', 'ses_main', t0, JSON.stringify({ type: 'text', text: 'Why is login failing?' }));
+  insP.run('p2', 'm2', 'ses_main', t1, JSON.stringify({ type: 'text', text: 'Token expiry check had a typo.' }));
+  db.close();
+
+  // Also add a legacy JSON OpenCode session
+  write('opencode/storage/session/proj1/ses_legacy.json', JSON.stringify({
+    id: 'ses_legacy', title: 'Legacy task', directory: '/work/old', time: { created: t0, updated: t0 },
+  }));
+  write('opencode/storage/message/ses_legacy/msg1.json', JSON.stringify({
+    id: 'msg1', sessionID: 'ses_legacy', role: 'user', time: { created: t0 },
+  }));
+  write('opencode/storage/message/ses_legacy/msg2.json', JSON.stringify({
+    id: 'msg2', sessionID: 'ses_legacy', role: 'assistant', modelID: 'gpt-5', cost: 0.02, time: { created: t0, completed: t0 },
+    tokens: { input: 400, output: 100, reasoning: 0, cache: { read: 0, write: 0 }, total: 500 },
+  }));
+  write('opencode/storage/part/msg1/p1.json', JSON.stringify({ type: 'text', text: 'Legacy prompt' }));
+  write('opencode/storage/part/msg2/p2.json', JSON.stringify({ type: 'text', text: 'Legacy answer' }));
+
+  const r = run('scan', '--days', '7', '--provider', 'opencode');
+  assert.equal(r.sessions.length, 2);
+  assert.equal(r.usage.byProvider.opencode.sessions, 2);
+  assert.equal(r.usage.byProvider.opencode.total, 2100);
+  assert.ok(Math.abs(r.usage.byProvider.opencode.costUsd - 0.06) < 1e-12);
+  const main = r.sessions.find(x => x.id === 'ses_main');
+  assert.equal(main.tokens.total, 1600);
+  assert.equal(main.snippet, 'Why is login failing?');
+  assert.equal(main.turns, 1);
+
+  const prevSql = run('preview', '--provider', 'opencode', '--path', main.path, '--limit', '10');
+  assert.deepEqual(prevSql.messages.map(m => [m.role, m.text]), [
+    ['user', 'Why is login failing?'],
+    ['assistant', 'Token expiry check had a typo.'],
+  ]);
+  const legacy = r.sessions.find(x => x.id === 'ses_legacy');
+  const prevLeg = run('preview', '--provider', 'opencode', '--path', legacy.path, '--limit', '10');
+  assert.deepEqual(prevLeg.messages.map(m => [m.role, m.text]), [
+    ['user', 'Legacy prompt'],
+    ['assistant', 'Legacy answer'],
+  ]);
 });

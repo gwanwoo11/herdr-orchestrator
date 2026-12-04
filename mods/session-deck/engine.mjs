@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const providers = ['agy', 'claude', 'codex'];
+const providers = ['agy', 'claude', 'codex', 'pi', 'opencode'];
 const fields = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'total'];
 const emptyTokens = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 });
 const emptyStats = () => ({ sessions: 0, ...emptyTokens(), costUsd: 0 });
@@ -16,6 +16,7 @@ const iso = value => {
   const ms = typeof value === 'number' ? value : Date.parse(value);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
 };
+const epochIso = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1e11) ? iso(value * 1000) : iso(value);
 
 // Estimated USD per million tokens: uncached input, output (includes thinking),
 // cache read, short-lived cache write. Family matches use a representative
@@ -42,8 +43,14 @@ const prices = [
   [/neon/i, [3, 15, 0.15, 3]],
   [/flash/i, [0.3, 2.5, 0.03, 0.3]],
   [/gemini.*pro/i, [1.25, 10, 0.125, 1.25]],
+  [/gpt-4\.1-mini|gpt-4o-mini/i, [0.4, 1.6, 0.1, 0.4]],
+  [/gpt-4/i, [2, 8, 0.5, 2]],
+  [/deepseek/i, [0.28, 0.42, 0.028, 0.28]],
+  [/qwen/i, [0.4, 1.2, 0.04, 0.4]],
+  [/kimi|moonshot/i, [0.6, 2.5, 0.15, 0.6]],
+  [/glm/i, [0.5, 2, 0.1, 0.5]],
 ];
-const familyFallback = { agy: 'neon', claude: 'sonnet', codex: 'sol' };
+const familyFallback = { agy: 'neon', claude: 'sonnet', codex: 'sol', pi: 'sonnet', opencode: 'sonnet' };
 function estimatedCost(provider, model, t) {
   const rates = prices.find(([re]) => re.test(model)) ?? prices.find(([re]) => re.test(familyFallback[provider]));
   const [input, output, read, write] = rates[1];
@@ -51,6 +58,17 @@ function estimatedCost(provider, model, t) {
 }
 
 function tokens(provider, raw) {
+  if (!raw || typeof raw !== 'object') return emptyTokens();
+  if (provider === 'pi' || provider === 'opencode') {
+    const input = number(raw.input ?? raw.input_tokens);
+    const output = number(raw.output ?? raw.output_tokens);
+    const cacheRead = number(raw.cache?.read ?? raw.cacheRead ?? raw.cache_read_input_tokens ?? raw.cached_input_tokens);
+    const cacheWrite = number(raw.cache?.write ?? raw.cacheWrite ?? raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens);
+    const reasoning = number(raw.reasoning ?? raw.thinking ?? raw.reasoning_output_tokens);
+    const sum = input + output + cacheRead + cacheWrite + (provider === 'opencode' ? reasoning : 0);
+    const rawTotal = number(raw.total ?? raw.totalTokens ?? raw.total_tokens);
+    return { input, output, cacheRead, cacheWrite, reasoning, total: Math.max(rawTotal, sum) };
+  }
   const input = number(raw.input_tokens);
   const cacheRead = number(raw.cache_read_input_tokens ?? raw.cached_input_tokens ?? raw.cache_read_tokens);
   const cacheWrite = number(raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens);
@@ -211,11 +229,12 @@ function timeRange(record, time) {
   if (ts && record.updatedAt < ts) record.updatedAt = ts;
   return ts;
 }
-function addBucket(map, day, model, usage) {
+function addBucket(map, day, model, usage, cost = 0) {
   const key = day + '\t' + model;
   let bucket = map.get(key);
   if (!bucket) { bucket = { day, model, ...emptyTokens() }; map.set(key, bucket); }
   add(bucket, usage);
+  if (cost > 0) bucket.costUsd = (bucket.costUsd || 0) + cost;
 }
 function finalize(record, fallback) {
   record.createdAt ||= fallback;
@@ -397,6 +416,46 @@ async function parseCodex(file, stat, id, prevCached = null) {
   return { record: finalize(r, iso(stat.mtimeMs)), consumed, meta: { prev: packTokens(prev), metaTime } };
 }
 
+async function parsePi(file, stat, id, prevCached = null) {
+  const startOffset = prevCached && prevCached.consumed > 0 && stat.size >= prevCached.consumed && prevCached.record ? prevCached.consumed : 0;
+  const r = hydrateRecord(startOffset ? prevCached.record : null, 'pi', file, id);
+  let custom = startOffset ? (prevCached.meta?.custom || '') : '';
+  const consumed = await readRows(file, stat.size, 'pi', e => {
+    if (e.type === 'session') {
+      r.id = e.id || r.id;
+      r.cwd = e.cwd || r.cwd;
+      timeRange(r, e.timestamp);
+    } else if (e.type === 'session_info') {
+      if (typeof e.name === 'string' && e.name.trim()) custom = e.name.trim();
+    } else if (e.type === 'model_change') {
+      r.model = e.modelId || e.model || r.model;
+    } else if (e.type === 'message' && e.message && typeof e.message === 'object') {
+      const m = e.message;
+      const ts = timeRange(r, e.timestamp ?? m.timestamp) || iso(stat.mtimeMs);
+      if (m.role === 'user') {
+        const prompt = cleanPrompt(messageText(m.content));
+        if (prompt) {
+          r.turns++;
+          r.title ||= titleOf(prompt);
+          r.snippet ||= snippetOf(prompt);
+        }
+      } else if (m.role === 'assistant') {
+        const reply = snippetOf(messageText(m.content));
+        if (reply && (!r.snippet || r.snippet === r.title)) r.snippet = reply;
+        const model = m.model || r.model || 'unknown';
+        if (m.model) r.model = m.model;
+        if (m.usage && typeof m.usage === 'object') {
+          const t = tokens('pi', m.usage);
+          const reported = number(typeof m.usage.cost === 'object' ? m.usage.cost?.total : m.usage.cost);
+          if (fields.some(k => t[k])) addBucket(r.buckets, ts.slice(0, 10), model, t, reported);
+        }
+      }
+    }
+  }, false, startOffset);
+  if (custom) r.title = titleOf(custom);
+  return { record: finalize(r, iso(stat.mtimeMs)), consumed, meta: { custom } };
+}
+
 function entries(dir, warnings) {
   try { return fs.readdirSync(dir, { withFileTypes: true }); }
   catch (e) {
@@ -406,6 +465,16 @@ function entries(dir, warnings) {
 }
 function fileStat(file) {
   return fs.statSync(file, { throwIfNoEntry: false });
+}
+async function openSqlite(file) {
+  const { DatabaseSync } = await import('node:sqlite');
+  try { return new DatabaseSync(file, { readOnly: true }); }
+  catch (err) {
+    // A checkpointed WAL database on read-only storage cannot create its
+    // shared-memory sidecar. Immutable mode is safe only without a live WAL.
+    if (fileStat(file + '-wal')?.size) throw err;
+    return new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
+  }
 }
 function workspace(uris) {
   try {
@@ -425,14 +494,7 @@ async function agyIndex(home, warnings) {
   if (!fs.existsSync(file)) return rows;
   let db;
   try {
-    const { DatabaseSync } = await import('node:sqlite');
-    try { db = new DatabaseSync(file, { readOnly: true }); }
-    catch (err) {
-      // A checkpointed WAL database on read-only storage cannot create its
-      // shared-memory sidecar. Immutable mode is safe only without a live WAL.
-      if (fileStat(file + '-wal')?.size) throw err;
-      db = new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
-    }
+    db = await openSqlite(file);
     const columns = db.prepare('PRAGMA table_info(conversation_summaries)').all().map(c => c.name);
     const select = ['conversation_id','parent_conversation_id','title','preview','workspace_uris','last_modified_time','created_at']
       .filter(c => columns.includes(c)).join(',');
@@ -440,6 +502,201 @@ async function agyIndex(home, warnings) {
   } catch (e) { warnings.push(`Antigravity metadata unavailable; using transcripts (${e.code || e.message}).`); }
   finally { db?.close(); }
   return rows;
+}
+function openCodeDirs() {
+  const dirs = new Set();
+  if (process.env.OPENCODE_DATA) dirs.add(process.env.OPENCODE_DATA);
+  if (process.env.XDG_DATA_HOME) dirs.add(path.join(process.env.XDG_DATA_HOME, 'opencode'));
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) dirs.add(path.join(process.env.LOCALAPPDATA, 'opencode'));
+    if (process.env.APPDATA) dirs.add(path.join(process.env.APPDATA, 'opencode'));
+  }
+  dirs.add(path.join(os.homedir(), '.local', 'share', 'opencode'));
+  return [...dirs];
+}
+async function loadOpenCodeDb(dbFile, old, fresh, warnings) {
+  const stat = fileStat(dbFile);
+  if (!stat?.isFile()) return { records: [], dirty: false };
+  const wal = fileStat(dbFile + '-wal');
+  const sig = `${stat.mtimeMs}:${stat.size}:${wal?.mtimeMs || 0}:${wal?.size || 0}`;
+  const cached = old[dbFile];
+  if (cached?.sig === sig && Array.isArray(cached.records)) {
+    fresh[dbFile] = cached;
+    return { records: cached.records, dirty: false };
+  }
+  let db;
+  try {
+    db = await openSqlite(dbFile);
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(t => t.name));
+    if (!tables.has('session') || !tables.has('message')) return { records: [], dirty: false };
+    const sCols = new Set(db.prepare('PRAGMA table_info(session)').all().map(c => c.name));
+    const mCols = new Set(db.prepare('PRAGMA table_info(message)').all().map(c => c.name));
+    const sSelect = ['id', 'parent_id', 'title', 'directory', 'time_created', 'time_updated'].filter(c => sCols.has(c)).join(',');
+    const mSelect = ['id', 'session_id', 'time_created', 'data'].filter(c => mCols.has(c)).join(',');
+    const byId = new Map(), parents = new Map();
+    for (const row of db.prepare('SELECT ' + sSelect + ' FROM session').all()) {
+      if (!row.id) continue;
+      if (row.parent_id) parents.set(row.id, row.parent_id);
+      const r = newRecord('opencode', dbFile + '#' + row.id, row.id);
+      r.title = typeof row.title === 'string' ? row.title : '';
+      r.cwd = typeof row.directory === 'string' ? row.directory : '';
+      r.createdAt = epochIso(row.time_created);
+      r.updatedAt = epochIso(row.time_updated) || r.createdAt;
+      byId.set(row.id, r);
+    }
+    const rootOf = id => {
+      let cur = id;
+      const seen = new Set();
+      while (parents.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        const p = parents.get(cur);
+        if (!byId.has(p)) break;
+        cur = p;
+      }
+      return cur;
+    };
+    for (const row of db.prepare('SELECT ' + mSelect + ' FROM message').all()) {
+      const target = byId.get(rootOf(row.session_id));
+      if (!target || !row.data) continue;
+      let d;
+      try { d = JSON.parse(row.data); } catch { continue; }
+      const ts = timeRange(target, epochIso(d.time?.completed ?? d.time?.created ?? row.time_created)) || target.updatedAt || iso(stat.mtimeMs);
+      if (d.role === 'user') {
+        if (row.session_id === target.id) target.turns++;
+        continue;
+      }
+      if (d.role === 'assistant') {
+        const model = d.modelID || d.model?.modelID || d.model?.id || target.model || 'unknown';
+        if (model !== 'unknown') target.model = model;
+        if (d.tokens && typeof d.tokens === 'object') {
+          const t = tokens('opencode', d.tokens);
+          const reported = number(d.cost);
+          if (fields.some(k => t[k])) addBucket(target.buckets, ts.slice(0, 10), model, t, reported);
+        }
+      }
+    }
+    if (tables.has('part')) {
+      const pCols = new Set(db.prepare('PRAGMA table_info(part)').all().map(c => c.name));
+      if (pCols.has('session_id') && pCols.has('data')) {
+        const order = pCols.has('time_created') ? ' ORDER BY time_created ASC' : '';
+        for (const row of db.prepare('SELECT session_id, data FROM part' + order).all()) {
+          const target = byId.get(row.session_id);
+          if (!target || target.snippet) continue;
+          let d;
+          try { d = JSON.parse(row.data); } catch { continue; }
+          if (d?.type === 'text' && typeof d.text === 'string' && !d.synthetic && !d.ignored) {
+            const s = snippetOf(cleanPrompt(d.text));
+            if (s && s !== target.title) target.snippet = s;
+          }
+        }
+      }
+    }
+    const list = [];
+    for (const [id, r] of byId) {
+      if (parents.has(id) && byId.has(parents.get(id))) continue;
+      list.push(finalize(r, iso(stat.mtimeMs)));
+    }
+    fresh[dbFile] = { sig, records: list };
+    return { records: list, dirty: true };
+  } catch (e) {
+    warnings.push(`Cannot read OpenCode database ${dbFile}: ${e.message}`);
+    return { records: [], dirty: false };
+  } finally { db?.close(); }
+}
+function loadOpenCodeLegacy(storageDir, old, fresh, warnings) {
+  const sessionRoot = path.join(storageDir, 'session');
+  if (!fileStat(sessionRoot)?.isDirectory()) return { records: [], dirty: false };
+  const msgRoot = path.join(storageDir, 'message');
+  const partRoot = path.join(storageDir, 'part');
+  const byId = new Map(), parents = new Map();
+  let dirty = false;
+  for (const proj of entries(sessionRoot, warnings)) {
+    if (!proj.isDirectory()) continue;
+    const projDir = path.join(sessionRoot, proj.name);
+    for (const f of entries(projDir, warnings)) {
+      if (!f.isFile() || !f.name.endsWith('.json')) continue;
+      const file = path.join(projDir, f.name);
+      try {
+        const sStat = fileStat(file);
+        if (!sStat?.isFile()) continue;
+        const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const id = s.id || f.name.slice(0, -5);
+        const mDir = path.join(msgRoot, id);
+        const mFiles = entries(mDir, warnings).filter(x => x.isFile() && x.name.endsWith('.json'));
+        let maxMtime = sStat.mtimeMs;
+        for (const mf of mFiles) { const st = fileStat(path.join(mDir, mf.name)); if (st && st.mtimeMs > maxMtime) maxMtime = st.mtimeMs; }
+        const sig = `${sStat.mtimeMs}:${mFiles.length}:${maxMtime}`;
+        if (s.parentID) parents.set(id, s.parentID);
+        const cached = old[file];
+        if (cached?.sig === sig && cached.record) {
+          fresh[file] = cached;
+          byId.set(id, hydrateRecord(cached.record, 'opencode', file, id));
+          continue;
+        }
+        const r = newRecord('opencode', file, id);
+        r.title = typeof s.title === 'string' ? s.title : '';
+        r.cwd = typeof s.directory === 'string' ? s.directory : '';
+        r.createdAt = epochIso(s.time?.created) || iso(sStat.mtimeMs);
+        r.updatedAt = epochIso(s.time?.updated) || r.createdAt;
+        for (const mf of mFiles) {
+          try {
+            const m = JSON.parse(fs.readFileSync(path.join(mDir, mf.name), 'utf8'));
+            const ts = timeRange(r, epochIso(m.time?.completed ?? m.time?.created)) || r.updatedAt;
+            if (m.role === 'user') {
+              r.turns++;
+              if (!r.snippet && m.id) {
+                for (const pf of entries(path.join(partRoot, m.id), warnings)) {
+                  if (!pf.isFile() || !pf.name.endsWith('.json')) continue;
+                  try {
+                    const pt = JSON.parse(fs.readFileSync(path.join(partRoot, m.id, pf.name), 'utf8'));
+                    if (pt?.type === 'text' && typeof pt.text === 'string' && !pt.synthetic && !pt.ignored) {
+                      const sn = snippetOf(cleanPrompt(pt.text));
+                      if (sn && sn !== r.title) { r.snippet = sn; break; }
+                    }
+                  } catch {}
+                }
+              }
+            } else if (m.role === 'assistant') {
+              const model = m.modelID || m.model?.modelID || m.model?.id || r.model || 'unknown';
+              if (model !== 'unknown') r.model = model;
+              if (m.tokens && typeof m.tokens === 'object') {
+                const t = tokens('opencode', m.tokens);
+                const reported = number(m.cost);
+                if (fields.some(k => t[k])) addBucket(r.buckets, ts.slice(0, 10), model, t, reported);
+              }
+            }
+          } catch {}
+        }
+        const fin = finalize(r, iso(sStat.mtimeMs));
+        fresh[file] = { sig, record: fin };
+        dirty = true;
+        byId.set(id, hydrateRecord(fin, 'opencode', file, id));
+      } catch (e) { warnings.push(`Cannot scan OpenCode session ${file}: ${e.message}`); }
+    }
+  }
+  // Roll child sub-agent buckets into root parent when present.
+  for (const [id, r] of byId) {
+    if (!parents.has(id)) continue;
+    let cur = id;
+    const seen = new Set();
+    while (parents.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      const p = parents.get(cur);
+      if (!byId.has(p)) break;
+      cur = p;
+    }
+    if (cur !== id) {
+      const parent = byId.get(cur);
+      for (const b of r.buckets.values()) addBucket(parent.buckets, b.day, b.model, b, b.costUsd || 0);
+      if (r.updatedAt > parent.updatedAt) parent.updatedAt = r.updatedAt;
+    }
+  }
+  const list = [];
+  for (const [id, r] of byId) {
+    if (parents.has(id) && byId.has(parents.get(id))) continue;
+    list.push(finalize(r, r.updatedAt || iso(0)));
+  }
+  return { records: list, dirty };
 }
 function discover(roots, agyRows, warnings) {
   const files = [];
@@ -472,6 +729,15 @@ function discover(roots, agyRows, warnings) {
   }
   rollouts(path.join(roots.codex, 'sessions'));
   if (skipped) warnings.push(`Skipped ${skipped} compressed Codex rollouts; this Node runtime lacks zstd.`);
+  function piSessions(dir) {
+    for (const e of entries(dir, warnings)) {
+      const file = path.join(dir, e.name);
+      if (e.isDirectory()) { piSessions(file); continue; }
+      if (!e.isFile() || !e.name.endsWith('.jsonl')) continue;
+      files.push(['pi', file, e.name.slice(0, -6)]);
+    }
+  }
+  piSessions(roots.piSessions);
   return files;
 }
 
@@ -504,16 +770,28 @@ async function codexTitles(home, warnings) {
 }
 
 async function loadRecords(warnings) {
+  const piBase = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
   const roots = { agy: process.env.AGY_HOME || path.join(os.homedir(), '.gemini', 'antigravity-cli'),
     claude: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
-    codex: process.env.CODEX_HOME || path.join(os.homedir(), '.codex') };
+    codex: process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
+    piSessions: process.env.PI_CODING_AGENT_SESSION_DIR || path.join(piBase, 'sessions') };
   const cacheDir = process.env.SESSION_DECK_CACHE_DIR || path.join(os.tmpdir(), 'herdr-session-deck' + (process.getuid ? '-' + process.getuid() : ''));
   const cacheFile = path.join(cacheDir, 'cache-v3.json');
   const old = readCache(cacheFile), fresh = Object.create(null);
   const index = await agyIndex(roots.agy, warnings), titles = await codexTitles(roots.codex, warnings);
-  const parsers = { agy: parseAgy, claude: parseClaude, codex: parseCodex };
+  const parsers = { agy: parseAgy, claude: parseClaude, codex: parseCodex, pi: parsePi };
   const records = new Map();
   let dirty = false;
+  function upsertRecord(provider, r) {
+    r = { ...r };
+    r.title = titleOf(r.title) || r.id;
+    if (r.snippet === r.title) r.snippet = '';
+    r.project = (r.cwd || '').split(/[\\/]/).filter(Boolean).at(-1) || '';
+    const key = provider + '\t' + r.id;
+    const existing = records.get(key);
+    if (!existing || r.updatedAt > existing.updatedAt ||
+      (r.updatedAt === existing.updatedAt && existing.path.endsWith('.zst'))) records.set(key, r);
+  }
   for (const [provider, file, id] of discover(roots, index, warnings)) {
     try {
       const stat = fileStat(file), metadata = provider === 'agy' && index.get(id);
@@ -541,14 +819,28 @@ async function loadRecords(warnings) {
         const modified = iso(metadata.last_modified_time);
         if (modified > r.updatedAt) r.updatedAt = modified;
       } else if (provider === 'codex') r.title = titles.get(r.id) || r.title;
-      r.title = titleOf(r.title) || r.id;
-      if (r.snippet === r.title) r.snippet = '';
-      r.project = r.cwd.split(/[\\/]/).filter(Boolean).at(-1) || '';
-      const key = provider + '\t' + r.id;
-      const existing = records.get(key);
-      if (!existing || r.updatedAt > existing.updatedAt ||
-        (r.updatedAt === existing.updatedAt && existing.path.endsWith('.zst'))) records.set(key, r);
+      upsertRecord(provider, r);
     } catch (e) { warnings.push(`Cannot scan ${file}: ${e.message}`); }
+  }
+  // OpenCode: SQLite opencode.db (current) + legacy JSON storage/
+  const seenDb = new Set();
+  const dbFiles = process.env.OPENCODE_DB ? [process.env.OPENCODE_DB] : openCodeDirs().map(d => path.join(d, 'opencode.db'));
+  for (const dbFile of dbFiles) {
+    const norm = path.resolve(dbFile);
+    if (seenDb.has(norm)) continue;
+    seenDb.add(norm);
+    const res = await loadOpenCodeDb(dbFile, old, fresh, warnings);
+    if (res.dirty) dirty = true;
+    for (const r of res.records) upsertRecord('opencode', r);
+  }
+  const seenStorage = new Set();
+  for (const dir of openCodeDirs()) {
+    const stDir = path.resolve(path.join(dir, 'storage'));
+    if (seenStorage.has(stDir)) continue;
+    seenStorage.add(stDir);
+    const res = loadOpenCodeLegacy(stDir, old, fresh, warnings);
+    if (res.dirty) dirty = true;
+    for (const r of res.records) upsertRecord('opencode', r);
   }
   if (dirty || Object.keys(old).length !== Object.keys(fresh).length) saveCache(cacheFile, fresh, warnings);
   return [...records.values()];
@@ -582,8 +874,8 @@ function aggregate(records, days, now) {
       if (!seenModels.has(model)) { row.sessions++; seenModels.add(model); }
       return row;
     }
-    function credit(day, model, t) {
-      const price = estimatedCost(provider, model, t);
+    function credit(day, model, t, reportedCost = 0) {
+      const price = reportedCost > 0 ? reportedCost : estimatedCost(provider, model, t);
       if (day >= cutoff7d) {
         rolling.last7d[provider].total += t.total;
         rolling.last7d[provider].costUsd += price;
@@ -597,7 +889,7 @@ function aggregate(records, days, now) {
         add(row, t); row.costUsd += price;
       }
       let d = byDay.get(day);
-      if (!d) { d = { day, agy: 0, claude: 0, codex: 0, total: 0, costUsd: 0 }; byDay.set(day, d); }
+      if (!d) { d = { day, ...Object.fromEntries(providers.map(p => [p, 0])), total: 0, costUsd: 0 }; byDay.set(day, d); }
       d[provider] += t.total; d.total += t.total; d.costUsd += price;
     }
     const all = emptyTokens();
@@ -612,8 +904,9 @@ function aggregate(records, days, now) {
     } else {
       for (const bucket of r.buckets) {
         add(all, bucket);
-        cost += estimatedCost(provider, bucket.model, bucket);
-        credit(bucket.day, bucket.model, bucket);
+        const bc = number(bucket.costUsd) > 0 ? number(bucket.costUsd) : estimatedCost(provider, bucket.model, bucket);
+        cost += bc;
+        credit(bucket.day, bucket.model, bucket, number(bucket.costUsd));
       }
     }
     r.tokens = all;
@@ -645,8 +938,83 @@ async function scan({ days, limit, provider, query }) {
     scanMs: Math.round(performance.now() - start), sessions, usage, warnings };
 }
 
+async function previewOpenCode(file, limit) {
+  const messages = [];
+  let truncated = false;
+  const hashIdx = file.lastIndexOf('#');
+  if (hashIdx > 0 && file.slice(0, hashIdx).endsWith('.db')) {
+    const dbFile = file.slice(0, hashIdx), sessionId = file.slice(hashIdx + 1);
+    if (!fs.existsSync(dbFile)) throw new Error('OpenCode database not found.');
+    let db;
+    try {
+      db = await openSqlite(dbFile);
+      const mRows = db.prepare('SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC').all(sessionId);
+      const partsByMsg = new Map();
+      const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(t => t.name));
+      if (tables.has('part')) {
+        for (const p of db.prepare('SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC').all(sessionId)) {
+          let pd;
+          try { pd = JSON.parse(p.data); } catch { continue; }
+          if (pd?.type === 'text' && typeof pd.text === 'string' && !pd.synthetic && !pd.ignored) {
+            const arr = partsByMsg.get(p.message_id) || [];
+            arr.push(pd.text);
+            partsByMsg.set(p.message_id, arr);
+          }
+        }
+      }
+      let model = '';
+      for (const row of mRows) {
+        let d;
+        try { d = JSON.parse(row.data); } catch { continue; }
+        if (d.role !== 'user' && d.role !== 'assistant') continue;
+        if (d.role === 'assistant') model = d.modelID || d.model?.modelID || d.model?.id || model;
+        let text = (partsByMsg.get(row.id) || []).join('\n').trim();
+        if (d.role === 'user') text = cleanPrompt(text);
+        if (!text) continue;
+        if (messages.length === limit) { truncated = true; break; }
+        messages.push({ role: d.role, text, ts: epochIso(d.time?.completed ?? d.time?.created ?? row.time_created), model });
+      }
+    } finally { db?.close(); }
+    return { ok: true, provider: 'opencode', messages, truncated };
+  }
+  // Legacy JSON layout: <storage>/session/<project>/<sessionId>.json
+  const session = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const sessionId = session.id || path.basename(file, '.json');
+  const storageDir = path.dirname(path.dirname(path.dirname(file)));
+  const mDir = path.join(storageDir, 'message', sessionId);
+  const partRoot = path.join(storageDir, 'part');
+  const rawMsgs = [];
+  for (const mf of entries(mDir, [])) {
+    if (!mf.isFile() || !mf.name.endsWith('.json')) continue;
+    try { rawMsgs.push(JSON.parse(fs.readFileSync(path.join(mDir, mf.name), 'utf8'))); } catch {}
+  }
+  rawMsgs.sort((a, b) => (a.time?.created || 0) - (b.time?.created || 0));
+  let model = '';
+  for (const m of rawMsgs) {
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
+    if (m.role === 'assistant') model = m.modelID || m.model?.modelID || m.model?.id || model;
+    const chunks = [];
+    if (m.id) {
+      for (const pf of entries(path.join(partRoot, m.id), [])) {
+        if (!pf.isFile() || !pf.name.endsWith('.json')) continue;
+        try {
+          const pt = JSON.parse(fs.readFileSync(path.join(partRoot, m.id, pf.name), 'utf8'));
+          if (pt?.type === 'text' && typeof pt.text === 'string' && !pt.synthetic && !pt.ignored) chunks.push(pt.text);
+        } catch {}
+      }
+    }
+    let text = chunks.join('\n').trim();
+    if (m.role === 'user') text = cleanPrompt(text);
+    if (!text) continue;
+    if (messages.length === limit) { truncated = true; break; }
+    messages.push({ role: m.role, text, ts: epochIso(m.time?.completed ?? m.time?.created), model });
+  }
+  return { ok: true, provider: 'opencode', messages, truncated };
+}
+
 async function preview({ provider, path: file, limit }) {
   if (!file || !path.isAbsolute(file)) throw new Error('Preview requires an absolute --path.');
+  if (provider === 'opencode') return previewOpenCode(file, limit);
   const stat = fs.statSync(file);
   if (!stat.isFile()) throw new Error('Preview requires a transcript file.');
   const messages = [], last = {};
@@ -660,6 +1028,14 @@ async function preview({ provider, path: file, limit }) {
     } else if (provider === 'claude') {
       if (['user','assistant'].includes(e.type) && !e.isMeta && !e.isSidechain) {
         role = e.type; text = messageText(e.message?.content); model = e.message?.model || model;
+      }
+    } else if (provider === 'pi') {
+      if (e.type === 'model_change') model = e.modelId || e.model || model;
+      if (e.type === 'message' && ['user', 'assistant'].includes(e.message?.role)) {
+        role = e.message.role;
+        text = messageText(e.message.content);
+        model = e.message.model || model;
+        ts = e.timestamp ?? e.message.timestamp;
       }
     } else {
       if (e.type === 'turn_context') model = e.payload?.model || model;

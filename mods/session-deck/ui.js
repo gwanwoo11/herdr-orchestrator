@@ -3,11 +3,13 @@ import { h_flex, v_flex, Input } from "gpui-base";
 import { closeOverlay } from "herdr";
 
 const PROVIDERS = [
-  ["agy", "Antigravity", "icons/antigravity.svg", true],
-  ["claude", "Claude", "icons/claude.svg", true],
-  ["codex", "Codex", "icons/codex.svg", false],
+  ["agy", "Antigravity", "icons/antigravity.svg", true, true],
+  ["claude", "Claude", "icons/claude.svg", true, true],
+  ["codex", "Codex", "icons/codex.svg", false, true],
+  ["pi", "pi", "icons/pi.svg", true, false],
+  ["opencode", "OpenCode", "icons/opencode.svg", true, false],
 ];
-const providerInfo = p => PROVIDERS.find(x => x[0] === p) ?? [p, p, null, true];
+const providerInfo = p => PROVIDERS.find(x => x[0] === p) ?? [p, p, null, true, false];
 const providerIcon = (path, tint, size, color) => (tint ? svg(path).size(size).flex_none().text_color(color) : image(path).size(size).flex_none());
 const icon = name => "mods/workspace-chrome/" + name + ".svg";
 const clean = (v, n = 300) => String(v ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, n);
@@ -62,7 +64,7 @@ function fmtReset(resetsAt, resetText) {
 const pct = (a, b) => (b > 0 ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
 
 export function renderDeck(v, cx, t) {
-  const color = { agy: t.ansi4, claude: t.ansi3, codex: t.ansi2 };
+  const color = { agy: t.ansi4, claude: t.ansi3, codex: t.ansi2, pi: t.ansi5, opencode: t.ansi6 };
   const wide = v.width >= 700;
   const text = (value, c = t.foreground, size = 12) => div().min_w(0).text_size(size).text_color(c).child(clean(value, 4000));
   const stop = (_e, cx) => cx.stop_propagation();
@@ -256,7 +258,8 @@ export function renderDeck(v, cx, t) {
         .child(pill("q-refresh", qBusy ? "Checking…" : "Refresh quota", false, cx => v.loadQuota(machine, cx, true), { h: 22 })));
     if (qErr) quotaBox.child(text(qErr, t.ansi1, 11));
     const qCards = h_flex().gap(8).flex_wrap();
-    for (const [p, n, pIcon, pTint] of PROVIDERS) {
+    for (const [p, n, pIcon, pTint, hasQuota] of PROVIDERS) {
+      if (!hasQuota) continue;
       const info = q?.providers?.[p];
       const wins = info?.windows ?? [];
       const w7 = u.rolling?.last7d?.[p];
@@ -317,7 +320,7 @@ export function renderDeck(v, cx, t) {
     const days = Array.from({ length: 14 }, (_, i) => new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10)).map(d => byDay.get(d) || { day: d });
     const dMax = Math.max(0, ...days.map(d => d.total || 0));
     const daily = section("Daily Activity · 14 days")
-      .child(h_flex().gap(10).children(PROVIDERS.map(([p, n]) => h_flex().gap(4).items_center().child(div().size(7).rounded(4).bg(color[p])).child(text(n, t.muted, 10.5)))));
+      .child(h_flex().gap(10).flex_wrap().children(PROVIDERS.map(([p, n]) => h_flex().gap(4).items_center().child(div().size(7).rounded(4).bg(color[p])).child(text(n, t.muted, 10.5)))));
     for (const d of days) {
       const total = d.total || 0, stack = h_flex().h(8).w(`${pct(total, dMax)}%`).rounded(3).overflow_hidden();
       for (const [p] of PROVIDERS) if (d[p]) stack.child(div().h_full().w(`${pct(d[p], total)}%`).bg(color[p]));

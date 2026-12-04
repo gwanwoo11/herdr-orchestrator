@@ -8,6 +8,8 @@ import { renderDeck } from "./ui.js";
 export function argvFor(s, fork) {
   if (s.provider === "claude") return ["claude", "--resume", s.id, ...(fork ? ["--fork-session"] : [])];
   if (s.provider === "codex") return ["codex", "--no-daemon", fork ? "fork" : "resume", s.id];
+  if (s.provider === "pi") return ["pi", fork ? "--fork" : "--session", s.id];
+  if (s.provider === "opencode") return ["opencode", "--session", s.id, ...(fork ? ["--fork"] : [])];
   return ["agy", "--conversation", s.id];
 }
 
