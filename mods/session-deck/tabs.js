@@ -18,6 +18,7 @@ export function initTabs() {
     this.pressed = null;
     this.scroll = nativeBase.ScrollHandle?.new() || null;
     this.dockSeen = new Set();
+    this.healedSeen = new Set();
     this.dockQueue = [];
     this.dockRunning = false;
     this.overflowTabs = {};
@@ -30,22 +31,75 @@ export function initTabs() {
 // Auto-dock newly spawned worker sub-agents (local OR remote) in a clean layout:
 // 1st worker: split right of lead; 2nd-3rd: stack down in the right column (max 4 panes/tab);
 // 4th+ workers: overflow into new tabs (2x2, max 4 panes per overflow tab).
+// Also self-heals sub-agents that Herdr natively adopted side-by-side (full height) via
+// `--keep --label herdr.space=... --label herdr.tab=...` by parking and re-docking vertically.
+function wantDock(t) {
+  if (!t || t.state !== "live" || !t.parent) return false;
+  const dock = t.labels?.["herdr.dock"];
+  if (dock === "off" || dock === "none") return false;
+  return dock === "auto" || Boolean(t.program?.agent) || Boolean(t.template);
+}
+
 function scanAutoDock(cx) {
   const allPanes = panes();
-  const inPane = new Set(allPanes.map(p => p.terminal).filter(Boolean));
+  const paneByTerm = new Map();
+  for (const p of allPanes) if (p.terminal) paneByTerm.set(p.terminal, p);
   const live = terminals();
+  const termByAddr = new Map(live.map(t => [t.address, t]));
+
+  // 1) Undocked live child sub-agents -> dock automatically.
   for (const t of live) {
-    if (inPane.has(t.address)) { this.dockSeen.add(t.address); continue; }
-    if (t.state !== "live" || !t.parent || this.dockSeen.has(t.address)) continue;
+    if (paneByTerm.has(t.address)) { this.dockSeen.add(t.address); continue; }
+    if (this.dockSeen.has(t.address)) continue;
     const dock = t.labels?.["herdr.dock"];
     if (dock === "off" || dock === "none") { this.dockSeen.add(t.address); continue; }
-    const want = dock === "auto" || Boolean(t.program?.agent) || Boolean(t.template);
-    if (!want) continue;
+    if (!wantDock(t)) continue;
     // Wait until the parent actually has a pane in Herdr.
-    if (!allPanes.some(p => p.terminal === t.parent)) continue;
+    if (!paneByTerm.has(t.parent)) continue;
     this.dockSeen.add(t.address);
-    this.dockQueue.push({ address: t.address, parent: t.parent });
+    this.dockQueue.push({ kind: "dock", address: t.address, parent: t.parent });
   }
+
+  // 2) Self-heal horizontally adopted sub-agents: when a tab has lead + >=2 children
+  //    and >=2 children have full lead height (side-by-side instead of stacked right column),
+  //    park the extra horizontal children (keeps process alive) and re-dock vertically.
+  if (!this.dockRunning) {
+    const byTab = new Map();
+    for (const p of allPanes) {
+      if (!p.terminal) continue;
+      let arr = byTab.get(p.tab);
+      if (!arr) { arr = []; byTab.set(p.tab, arr); }
+      arr.push(p);
+    }
+    for (const [, tabPanes] of byTab) {
+      if (tabPanes.length < 3) continue;
+      const childrenByParent = new Map();
+      for (const p of tabPanes) {
+        const t = termByAddr.get(p.terminal);
+        if (!wantDock(t)) continue;
+        if (!tabPanes.some(q => q.terminal === t.parent)) continue;
+        let arr = childrenByParent.get(t.parent);
+        if (!arr) { arr = []; childrenByParent.set(t.parent, arr); }
+        arr.push(t);
+      }
+      for (const [parentAddr, kids] of childrenByParent) {
+        if (kids.length < 2) continue;
+        const parentTerm = termByAddr.get(parentAddr);
+        const pRows = Number(parentTerm?.rows) || 0;
+        if (pRows < 10) continue;
+        kids.sort((a, b) => (a.created_ms || 0) - (b.created_ms || 0) || a.address.localeCompare(b.address));
+        const fullHeight = kids.filter(k => (Number(k.rows) || 0) >= pRows - 2);
+        if (fullHeight.length < 2) continue;
+        // Keep the first child as the right-column anchor; re-dock subsequent full-height siblings down/overflow.
+        for (const extra of fullHeight.slice(1)) {
+          if (this.healedSeen.has(extra.address)) continue;
+          this.healedSeen.add(extra.address);
+          this.dockQueue.push({ kind: "heal", address: extra.address, parent: parentAddr });
+        }
+      }
+    }
+  }
+
   if (this.dockQueue.length && !this.dockRunning) drainAutoDock.call(this, cx);
 }
 
@@ -59,6 +113,36 @@ async function waitForPane(cx, address, maxMs = 3000) {
   return panes().find(p => p.terminal === address) ?? null;
 }
 
+async function waitForGone(cx, address, maxMs = 3000) {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    if (!panes().some(p => p.terminal === address)) return true;
+    await cx.sleep(100);
+  }
+  return !panes().some(p => p.terminal === address);
+}
+
+async function ensureFocus(cx, spaceId, tabId, paneId, maxMs = 1500) {
+  const deadline = Date.now() + maxMs;
+  if (focused()?.space !== spaceId) {
+    run("space.select", { id: spaceId });
+    while (Date.now() < deadline && focused()?.space !== spaceId) await cx.sleep(60);
+  }
+  if (tabId && focused()?.tab !== tabId) {
+    run("tab.select", { id: tabId });
+    while (Date.now() < deadline && focused()?.tab !== tabId) await cx.sleep(60);
+  }
+  if (paneId) {
+    run("pane.focus", { pane: paneId });
+    let ticks = 0;
+    while (Date.now() < deadline && focused()?.pane !== paneId) {
+      await cx.sleep(60);
+      if (++ticks === 5) run("pane.focus", { pane: paneId });
+    }
+  }
+  return !paneId || focused()?.pane === paneId;
+}
+
 function drainAutoDock(cx) {
   this.dockRunning = true;
   cx.spawn(async cx => {
@@ -68,30 +152,34 @@ function drainAutoDock(cx) {
         const item = this.dockQueue.shift();
         const curTerm = terminals().find(t => t.address === item.address);
         if (!curTerm || curTerm.state !== "live") continue;
-        if (panes().some(p => p.terminal === item.address)) continue;
+
+        if (item.kind === "heal") {
+          // Wait briefly to confirm it stayed full-height (not mid-resize from another client).
+          await cx.sleep(250);
+          const freshTerm = terminals().find(t => t.address === item.address);
+          const parentTerm = terminals().find(t => t.address === item.parent);
+          const pRows = Number(parentTerm?.rows) || 0;
+          if (!freshTerm || freshTerm.state !== "live" || !pRows || (Number(freshTerm.rows) || 0) < pRows - 2) continue;
+          if (!panes().some(p => p.terminal === item.address)) continue;
+          run("terminal.park", { terminal: item.address });
+          if (!(await waitForGone(cx, item.address))) continue;
+        } else if (panes().some(p => p.terminal === item.address)) {
+          continue;
+        }
 
         const parentPane = panes().find(p => p.terminal === item.parent);
         if (!parentPane) continue;
         const space = spaces().find(s => s.tabs.some(tb => tb.id === parentPane.tab));
         if (!space) continue;
 
-        if (focused()?.space !== space.id) {
-          run("space.select", { id: space.id });
-          await cx.sleep(150);
-        }
-
         const tabPanes = panes().filter(p => p.tab === parentPane.tab);
         if (tabPanes.length <= 1) {
-          run("tab.select", { id: parentPane.tab });
-          run("pane.focus", { pane: parentPane.pane });
-          await cx.sleep(80);
+          await ensureFocus(cx, space.id, parentPane.tab, parentPane.pane);
           run("terminal.keep", { terminal: item.address, place: "right" });
           await waitForPane(cx, item.address);
         } else if (tabPanes.length < 4) {
           const rightPane = tabPanes.filter(p => p.pane !== parentPane.pane).at(-1) ?? parentPane;
-          run("tab.select", { id: parentPane.tab });
-          run("pane.focus", { pane: rightPane.pane });
-          await cx.sleep(80);
+          await ensureFocus(cx, space.id, parentPane.tab, rightPane.pane);
           run("terminal.keep", { terminal: item.address, place: "down" });
           await waitForPane(cx, item.address);
         } else {
@@ -100,6 +188,7 @@ function drainAutoDock(cx) {
           let ov = list.at(-1);
           let ovPanes = ov ? panes().filter(p => p.tab === ov.tab) : [];
           if (!ov || ovPanes.length === 0 || ovPanes.length >= 4) {
+            await ensureFocus(cx, space.id, parentPane.tab, null);
             run("terminal.keep", { terminal: item.address, place: "tab" });
             const landed = await waitForPane(cx, item.address);
             if (landed) {
@@ -109,33 +198,27 @@ function drainAutoDock(cx) {
             }
             continue;
           }
-          run("tab.select", { id: ov.tab });
           if (ovPanes.length === 1) {
-            run("pane.focus", { pane: ov.nw });
-            await cx.sleep(80);
+            await ensureFocus(cx, space.id, ov.tab, ov.nw);
             run("terminal.keep", { terminal: item.address, place: "right" });
             const landed = await waitForPane(cx, item.address);
             if (landed) ov.ne = landed.pane;
             continue;
           } else if (ovPanes.length === 2) {
             const target = ovPanes.find(p => p.pane === ov.nw) ?? ovPanes[0];
-            run("pane.focus", { pane: target.pane });
-            await cx.sleep(80);
+            await ensureFocus(cx, space.id, ov.tab, target.pane);
             run("terminal.keep", { terminal: item.address, place: "down" });
             await waitForPane(cx, item.address);
           } else {
             const target = ovPanes.find(p => p.pane === ov.ne) ?? ovPanes.at(-1);
-            run("pane.focus", { pane: target.pane });
-            await cx.sleep(80);
+            await ensureFocus(cx, space.id, ov.tab, target.pane);
             run("terminal.keep", { terminal: item.address, place: "down" });
             await waitForPane(cx, item.address);
           }
         }
       }
       if (orig?.space) {
-        if (focused()?.space !== orig.space) { run("space.select", { id: orig.space }); await cx.sleep(100); }
-        if (orig.tab) run("tab.select", { id: orig.tab });
-        if (orig.pane) run("pane.focus", { pane: orig.pane });
+        await ensureFocus(cx, orig.space, orig.tab, orig.pane, 800);
       }
     } finally {
       this.dockRunning = false;

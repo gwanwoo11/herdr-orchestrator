@@ -33,23 +33,21 @@ Do NOT blindly run every worker on `ultra` or `max`. Choose effort dynamically p
 - **Genuine plateau-breaking Moonshot or deep algorithmic breakthrough:** Codex `ultra`, Claude `--effort max`
 
 ### Live Visibility in Herdr (Mandatory Pane Layout Rule — Local AND Remote)
-Always surface spawned workers live so the user can watch them in real time, **both locally and inside headless remote Linux servers without `herdr-app`**:
+Always surface spawned workers live so the user can watch them in real time, **both locally and on headless remote Linux servers** (the user's desktop Herdr app connects to the remote core and tiles them automatically):
 
 - **Maximum 4 panes per tab** (tab 1 holds lead on the left + up to 3 workers stacked vertically on the right; 4th+ workers overflow into new tabs with a 2×2 grid, max 4 panes each).
-- **Recommended automatic tiling (`session-deck` auto-docking listener):**
-  - Simply spawn every worker with `--label herdr.dock=auto` (do **NOT** manually add `herdr.space`/`herdr.tab` labels when `session-deck` is active, or Herdr will adopt them horizontally before the listener arranges them):
+- **Mandatory spawn flags (`--bg --label herdr.dock=auto`):**
+  - **ALWAYS** spawn every worker with `--bg --label herdr.dock=auto` — **both locally and on remote servers**:
     ```sh
     hc run --bg --label herdr.dock=auto --name worker-1 --cwd <repo> ...
     ```
-  - The connected Herdr desktop app (`session-deck` tab host) automatically detects new sub-agent workers on **both local and remote machines** within ~200ms and arranges them with official `terminal.keep`:
+  - **NEVER** pass `--keep`, `--label herdr.space=...`, or `--label herdr.tab=...` when spawning workers! Those labels bypass vertical stacking and force Herdr to tile every worker side-by-side horizontally.
+  - The user's connected Herdr desktop app (`session-deck` layout) automatically detects new sub-agent workers on **both local and remote machines** within ~200ms and arranges them with `terminal.keep`:
     - 1st worker → `place: "right"` of the lead pane
     - 2nd–3rd workers → `place: "down"` stacked vertically in the right column
     - 4th+ workers → `place: "tab"` overflow tabs (up to 4 panes in 2×2 per overflow tab)
     - Returns keyboard focus to the user's original pane automatically.
   - To suppress docking for a hidden utility terminal, pass `--label herdr.dock=off`.
-- **Fallback (only if the desktop app is NOT using the `session-deck` layout):**
-  - Local: call `herdr-app do terminal.keep --terminal <id> --place right` (then `down` / `tab`).
-  - Remote without `session-deck`: read `herdr.space` / `herdr.tab` from `hc get "$HC_TERMINAL_ID"` and pass `--keep --label herdr.space=$SPACE --label herdr.tab=$TAB` (or `tb-workers-2` past 4 panes).
 
 ### Windows `hc` Spawn Tip
 On Windows, if `hc run <template>` fails with `cannot start "sh"`, spawn the native binary directly with `--` argv (e.g. `claude.exe --model opus --effort <level> --permission-mode auto`, `codex.exe --no-daemon -m gpt-6.2-astra -c model_reasoning_effort=<level> -s workspace-write -a never`), inspect startup trust/hook prompts via `hc read` + `hc keys`, and deliver the task via `hc send` (avoid double quotes inside PowerShell native args).

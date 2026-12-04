@@ -101,10 +101,22 @@ if (-not $SkipMods) {
   }
   $layoutSrc = Join-Path $root 'layouts\session-deck.json'
   if (Test-Path -LiteralPath $layoutSrc) {
-    Copy-Item -Force -LiteralPath $layoutSrc -Destination (Join-Path $layoutsDir 'session-deck.json')
-    "installed layout: $(Join-Path $layoutsDir 'session-deck.json')"
+    $layoutDst = Join-Path $layoutsDir 'session-deck.json'
+    if (Test-Path -LiteralPath (Join-Path $modsDir 'docview')) {
+      Copy-Item -Force -LiteralPath $layoutSrc -Destination $layoutDst
+    } else {
+      $rawLayout = (Get-Content -LiteralPath $layoutSrc -Raw) -replace '"mod":\s*"docview"', '"mod": "files"'
+      [System.IO.File]::WriteAllText($layoutDst, $rawLayout, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    "installed layout: $layoutDst"
   }
-  if (Get-Command herdr-app -ErrorAction SilentlyContinue) { herdr-app check $deckDst }
+  if (Get-Command herdr-app -ErrorAction SilentlyContinue) {
+    herdr-app check $deckDst
+    try {
+      herdr-app do layout.switch --name session-deck 2>$null | Out-Null
+      if ($LASTEXITCODE -eq 0) { "activated layout: session-deck" }
+    } catch {}
+  }
   Set-GlobalKey $keysPath 'ctrl-shift-h' 'mod.open:session-deck' -Force
   "installed mod: $deckDst"
 

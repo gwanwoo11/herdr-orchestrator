@@ -103,11 +103,20 @@ if [ "$SKIP_MODS" -eq 0 ]; then
     [ -f "$f" ] && cp -f "$f" "$DECK_DST/$base"
   done
   if [ -f "$ROOT/layouts/session-deck.json" ]; then
-    cp -f "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
+    if [ -d "$MODS_DIR/docview" ]; then
+      cp -f "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
+    else
+      sed 's/"mod": "docview"/"mod": "files"/g' "$ROOT/layouts/session-deck.json" > "$LAYOUTS_DIR/session-deck.json"
+    fi
     echo "installed layout: $LAYOUTS_DIR/session-deck.json"
   fi
   if command -v herdr-app >/dev/null 2>&1; then
     herdr-app check "$DECK_DST"
+    if herdr-app do layout.switch --name session-deck >/dev/null 2>&1; then
+      echo "activated layout: session-deck"
+    else
+      echo "tip: open Herdr and switch layout to 'session-deck' (command palette -> Switch Layout) to enable auto-docking"
+    fi
   fi
   merge_key "$KEYS_PATH" "global" "$DECK_KEY" "mod.open:session-deck" "1"
   echo "installed mod: $DECK_DST"
