@@ -12,6 +12,9 @@ All-in-one setup for **[Herdr](https://herdr.dev) (`herdr-app` + `herdr-core`/`h
   - `astra-moonshot`: Codex (`ultra`) in an isolated `git worktree` — high-risk structural breakthroughs
   - `neon-worker`: Antigravity (`agy --mode auto`) — broad synthesis, UI/multimodal tasks, parallel implementation
   - *(Note: templates default to auto-approval flags for unattended sub-agents; adjust permissions in `templates/*.md` to taste.)*
+- **Always-On Enforcement Inside Herdr (`config/herdr-global-rule.md` + `hooks/claude-herdr-guard.mjs`):**
+  - Upserts a managed `HERDR_ORCHESTRATOR` rule block into `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` (preserving existing rules).
+  - Registers a lightweight Claude Code `PreToolUse` guard hook (`~/.claude/hooks/herdr-guard.mjs`) that only activates when `$HC_TERMINAL_ID` is set: blocks hidden internal `Agent`/`Task` routing (including `ripple:auto`) and `Bash(run_in_background=true)`, redirecting Claude to spawn visible `hc run --bg --label herdr.dock=auto ...` panes instead (set `HERDR_ALLOW_INTERNAL_AGENT=1` to bypass).
 - **Automatic Sub-Agent Tiling (`mods/session-deck/tabs.js`):**
   - Local & remote sub-agents automatically dock with lead on the left and up to 3 workers stacked vertically on the right (4th+ overflow into `Workers N` tabs in a 2×2 grid, max 4 panes/tab).
   - Self-heals horizontally adopted sub-agents into vertical stacks without interrupting running processes.

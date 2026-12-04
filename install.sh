@@ -121,6 +121,63 @@ for skill in herdr-core herdr-orchestrator docview-render; do
   echo "linked skill '$skill' -> claude, codex, antigravity"
 done
 
+# 4b. Install always-on global Herdr delegation rule into CLAUDE.md, AGENTS.md, GEMINI.md
+#     and register Claude Code PreToolUse guard (blocks hidden Agent/Task & background Bash inside Herdr)
+if command -v node >/dev/null 2>&1; then
+  if [ -f "$ROOT/config/herdr-global-rule.md" ]; then
+    node -e '
+      const fs = require("fs"), path = require("path");
+      const [rulePath, ...targets] = process.argv.slice(1);
+      const block = fs.readFileSync(rulePath, "utf8").trim();
+      const re = /<!-- HERDR_ORCHESTRATOR_BEGIN -->[\s\S]*?<!-- HERDR_ORCHESTRATOR_END -->/;
+      for (const file of targets) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        let cur = "";
+        try { cur = fs.readFileSync(file, "utf8"); } catch {}
+        let next;
+        if (re.test(cur)) next = cur.replace(re, block);
+        else next = cur.trim() ? cur.trimEnd() + "\n\n" + block + "\n" : block + "\n";
+        if (next !== cur) {
+          fs.writeFileSync(file, next, "utf8");
+          console.log("updated global rule:", file);
+        } else {
+          console.log("kept global rule:", file);
+        }
+      }
+    ' "$ROOT/config/herdr-global-rule.md" "$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/GEMINI.md"
+  fi
+
+  if [ -f "$ROOT/hooks/claude-herdr-guard.mjs" ]; then
+    CLAUDE_DIR="$HOME/.claude"
+    HOOK_DST="$CLAUDE_DIR/hooks/herdr-guard.mjs"
+    mkdir -p "$CLAUDE_DIR/hooks"
+    cp -f "$ROOT/hooks/claude-herdr-guard.mjs" "$HOOK_DST"
+    chmod +x "$HOOK_DST"
+    node -e '
+      const fs = require("fs");
+      const [settingsPath, hookPath] = process.argv.slice(1);
+      let cfg = {};
+      try { cfg = JSON.parse(fs.readFileSync(settingsPath, "utf8")); } catch {}
+      if (!cfg.hooks || typeof cfg.hooks !== "object") cfg.hooks = {};
+      if (!Array.isArray(cfg.hooks.PreToolUse)) cfg.hooks.PreToolUse = [];
+      const cmd = `node "${hookPath}"`;
+      const exists = cfg.hooks.PreToolUse.some(entry =>
+        Array.isArray(entry?.hooks) && entry.hooks.some(h => typeof h?.command === "string" && h.command.includes("herdr-guard.mjs"))
+      );
+      if (!exists) {
+        cfg.hooks.PreToolUse.push({
+          matcher: "Agent|Task|Bash",
+          hooks: [{ type: "command", command: cmd, timeout: 5 }]
+        });
+        fs.writeFileSync(settingsPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+        console.log("registered Claude PreToolUse guard:", settingsPath);
+      } else {
+        console.log("kept Claude PreToolUse guard:", settingsPath);
+      }
+    ' "$CLAUDE_DIR/settings.json" "$HOOK_DST"
+  fi
+fi
+
 # 5. Install Herdr mods (session-deck + docview + docview-slots + herdr-revive) and layout
 if [ "$SKIP_MODS" -eq 0 ]; then
   MODS_DIR="$APP_HOME/mods"

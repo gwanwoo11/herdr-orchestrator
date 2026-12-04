@@ -148,6 +148,67 @@ foreach ($skill in 'herdr-core', 'herdr-orchestrator', 'docview-render') {
   "linked skill '$skill' -> claude, codex, antigravity"
 }
 
+# 4b. Install always-on global Herdr delegation rule into CLAUDE.md, AGENTS.md, GEMINI.md
+#     and register Claude Code PreToolUse guard (blocks hidden Agent/Task & background Bash inside Herdr)
+$ruleSrc = Join-Path $root 'config\herdr-global-rule.md'
+if (Test-Path -LiteralPath $ruleSrc) {
+  $block = (Get-Content -LiteralPath $ruleSrc -Raw -Encoding UTF8).Trim()
+  $rulePattern = '(?s)<!-- HERDR_ORCHESTRATOR_BEGIN -->.*?<!-- HERDR_ORCHESTRATOR_END -->'
+  foreach ($target in @(
+    (Join-Path $HOME '.claude\CLAUDE.md'),
+    (Join-Path $HOME '.codex\AGENTS.md'),
+    (Join-Path $HOME '.gemini\GEMINI.md')
+  )) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+    $cur = if (Test-Path -LiteralPath $target) { Get-Content -LiteralPath $target -Raw -Encoding UTF8 } else { '' }
+    if ($null -eq $cur) { $cur = '' }
+    if ($cur -match $rulePattern) {
+      $next = [regex]::Replace($cur, $rulePattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $block })
+    } elseif ($cur.Trim()) {
+      $next = $cur.TrimEnd() + "`n`n" + $block + "`n"
+    } else {
+      $next = $block + "`n"
+    }
+    if ($next -ne $cur) {
+      [System.IO.File]::WriteAllText($target, $next, (New-Object System.Text.UTF8Encoding($false)))
+      "updated global rule: $target"
+    } else {
+      "kept global rule: $target"
+    }
+  }
+}
+
+$guardSrc = Join-Path $root 'hooks\claude-herdr-guard.mjs'
+if ((Test-Path -LiteralPath $guardSrc) -and (Get-Command node -ErrorAction SilentlyContinue)) {
+  $claudeDir = Join-Path $HOME '.claude'
+  $hookDst = Join-Path $claudeDir 'hooks\herdr-guard.mjs'
+  New-Item -ItemType Directory -Force -Path (Split-Path $hookDst) | Out-Null
+  Copy-Item -Force -LiteralPath $guardSrc -Destination $hookDst
+  $claudeSettings = Join-Path $claudeDir 'settings.json'
+  @'
+const fs = require("fs");
+const [settingsPath, hookPath] = process.argv.slice(2);
+let cfg = {};
+try { cfg = JSON.parse(fs.readFileSync(settingsPath, "utf8")); } catch {}
+if (!cfg.hooks || typeof cfg.hooks !== "object") cfg.hooks = {};
+if (!Array.isArray(cfg.hooks.PreToolUse)) cfg.hooks.PreToolUse = [];
+const cmd = `node "${hookPath}"`;
+const exists = cfg.hooks.PreToolUse.some(entry =>
+  Array.isArray(entry?.hooks) && entry.hooks.some(h => typeof h?.command === "string" && h.command.includes("herdr-guard.mjs"))
+);
+if (!exists) {
+  cfg.hooks.PreToolUse.push({
+    matcher: "Agent|Task|Bash",
+    hooks: [{ type: "command", command: cmd, timeout: 5 }]
+  });
+  fs.writeFileSync(settingsPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  console.log("registered Claude PreToolUse guard:", settingsPath);
+} else {
+  console.log("kept Claude PreToolUse guard:", settingsPath);
+}
+'@ | node - $claudeSettings $hookDst
+}
+
 # 5. Install Herdr mods (session-deck + docview + docview-slots + herdr-revive) and layout
 if (-not $SkipMods) {
   $modsDir = Join-Path $appHome 'mods'
