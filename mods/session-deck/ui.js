@@ -103,15 +103,17 @@ export function renderDeck(v, cx, t) {
     (!needle || [s.title, s.snippet, s.cwd, s.project, s.id, s.model].some(x => (x || "").toLowerCase().includes(needle)))
   );
 
-  // Match Herdr's native Changes/Files panel card frame (rounded 10, bg background, 1px border)
+  // Match Herdr's native Changes/Files panel: a card (rounded 10, 1px border) unless embedded bare in the sheet layout.
+  const bare = v.bare && !v.overlay;
   const root = v_flex().id("session-deck").track_focus(v.handle).on_key_down((e, cx) => v.key(e, cx))
     .on_size_change((size, cx) => { if (Math.abs(v.width - size.width) > 1) { v.width = size.width; cx.notify(); } })
     .size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
-    .when(!v.overlay, e => e.rounded(10).border_1().border_color(t.border));
+    .when(!v.overlay && !bare, e => e.rounded(10).border_1().border_color(t.border));
 
-  // Header: h(42) px(14), matches Changes panel header
-  root.child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b_1().border_color(t.border)
-    .child(div().font_semibold().child(v.mode === "usage" ? "Usage" : "Sessions"))
+  // Header: matches the Changes panel header (h 42 + rule as a card, h 32 at 12.5 when bare)
+  root.child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
+    .when(bare, e => e.text_size(12.5)).when(!bare, e => e.border_b_1().border_color(t.border))
+    .child((bare ? div().font_medium() : div().font_semibold()).child(v.mode === "usage" ? "Usage" : "Sessions"))
     .when(v.mode === "sessions", e => e.child(countBadge(`${sessions.length}`)))
     .child(div().flex_1())
     .child(h_flex().gap(2)

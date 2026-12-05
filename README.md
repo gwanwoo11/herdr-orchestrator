@@ -35,7 +35,7 @@ All-in-one setup for **[Herdr](https://herdr.dev) (`herdr-app` + `herdr-core`/`h
 - See [docs/DOCVIEW_RECIPE.md](docs/DOCVIEW_RECIPE.md) for architecture and optional tool notes (LibreOffice, `rhwp`, `poppler-utils` on Linux).
 
 ### 4. Unified Layout & Reboot Persistence
-- **`layouts/session-deck.json`:** Combines `Files` (`docview`), `Changes`, and `Sessions` (`session-deck`) in the right panel + auto-docking tab bar.
+- **`layouts/session-deck.json`:** Combines `Files` (`docview`), `Changes`, and `Sessions` (`session-deck`) in the right panel + auto-docking tab bar. Needs Herdr ≥ 0.1.19 (the "sheet" design). The installer derives it from your Herdr's shipped `layouts/main.json` (`scripts/session-deck-layout.mjs`), so re-running the installer after a Herdr update picks up the new look; the bundled file is the fallback.
 - **`restore_screen = true`** in `herdr-core/config.toml`.
 - **`dmazlum/herdr-revive`:** Auto-resumes Claude Code, Codex, pi, and Antigravity sessions after reboot/restart + one-key fork.
 

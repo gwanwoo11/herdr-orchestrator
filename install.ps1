@@ -223,8 +223,14 @@ if (-not $SkipMods) {
   $layoutSrc = Join-Path $root 'layouts\session-deck.json'
   if (Test-Path -LiteralPath $layoutSrc) {
     $layoutDst = Join-Path $layoutsDir 'session-deck.json'
-    Copy-Item -Force -LiteralPath $layoutSrc -Destination $layoutDst
-    "installed layout: $layoutDst"
+    # Derive from the installed Herdr's shipped main.json so Herdr's look updates are inherited;
+    # the script falls back to the bundled layout itself.
+    if (Get-Command node -ErrorAction SilentlyContinue) {
+      node (Join-Path $root 'scripts\session-deck-layout.mjs') $appHome $layoutSrc $layoutDst
+    } else {
+      Copy-Item -Force -LiteralPath $layoutSrc -Destination $layoutDst
+      "installed layout: $layoutDst (bundled copy; node not found)"
+    }
   }
   if (Get-Command herdr-app -ErrorAction SilentlyContinue) {
     herdr-app check (Join-Path $modsDir 'session-deck')

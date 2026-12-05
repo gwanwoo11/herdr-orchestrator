@@ -589,14 +589,17 @@ export default class DocView extends View {
     }
     const name = this.file ? baseName(this.file.path) : this.root ? baseName(this.root) : "";
     const showing = Boolean(this.file);
-    return v_flex().id("docview").track_focus(this.focus).size_full().min_h(0).rounded(10).overflow_hidden()
-      .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+    // bare: Herdr's sheet layout embeds panels without their own card (as shipped Files/Changes do).
+    const bare = ownProps().bare === true;
+    return v_flex().id("docview").track_focus(this.focus).size_full().min_h(0).overflow_hidden()
+      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border)).text_color(t.foreground).text_size(13)
       .on_mouse_down("left", () => { if (this.preview.kind !== "text") this.focus.focus(); })
       .on_key_down((e, cx) => this.key(e, cx))
-      .child(h_flex().h(42).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().h(bare ? 32 : 42).flex_none().px(12).gap(6).items_center().when(bare, (el) => el.text_size(12.5))
+        .when(!bare, (el) => el.border_b(1).border_color(t.border))
         .when(showing, (el) => el.child(div().id("docview-back").w(22).h(22).flex().items_center().justify_center().rounded(5)
           .cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.back(cx)).child("←")))
-        .child(div().flex_1().min_w(0).truncate().font_semibold().child(name || "No folder"))
+        .child(div().flex_1().min_w(0).truncate().when(bare, (el) => el.font_medium()).when(!bare, (el) => el.font_semibold()).child(name || "No folder"))
         .when(showing, (el) => el
           .child(this.button("docview-open", this.busy === "open" ? "Opening…" : "Open", (cx) => this.act("open", cx), t))
           .child(this.button("docview-copy", "Copy path", (cx) => this.act("copy", cx), t))

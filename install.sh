@@ -198,8 +198,14 @@ if [ "$SKIP_MODS" -eq 0 ]; then
     sync_mod "$mod"
   done
   if [ -f "$ROOT/layouts/session-deck.json" ]; then
-    cp -f "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
-    echo "installed layout: $LAYOUTS_DIR/session-deck.json"
+    # Derive from the installed Herdr's shipped main.json so Herdr's look updates are inherited;
+    # the script falls back to the bundled layout itself.
+    if command -v node >/dev/null 2>&1; then
+      node "$ROOT/scripts/session-deck-layout.mjs" "$APP_HOME" "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
+    else
+      cp -f "$ROOT/layouts/session-deck.json" "$LAYOUTS_DIR/session-deck.json"
+      echo "installed layout: $LAYOUTS_DIR/session-deck.json (bundled copy; node not found)"
+    fi
   fi
   if command -v herdr-app >/dev/null 2>&1; then
     herdr-app check "$MODS_DIR/session-deck"
