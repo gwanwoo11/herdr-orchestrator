@@ -63,6 +63,14 @@ cd herdr-orchestrator
 > ```
 > Installs only `hc` templates, `restore_screen = true`, and all global skills (`herdr-core`, `herdr-orchestrator`, `docview-render`) across Claude, Codex, Antigravity, and `~/.agents/skills`.
 
+## Automatic Updates
+
+The installer records this clone's path in `<herdr-app>/data/session-deck/repo.txt`. While Herdr is open, `session-deck` checks `origin/main` 10 s after start and every 15 minutes (`mods/session-deck/updater.mjs`, zero dependencies). When the clone is behind, it fast-forwards it (`git pull --ff-only`) and syncs only the files that changed — mods, the session-deck layout, `hc` templates, skills, the global rule block, and the Claude guard hook — so Herdr hot-reloads them with no command. It also re-derives the layout when a Herdr update ships a new `main.json`.
+
+- **Safe:** a clone with uncommitted changes, or not on `main`, is never pulled; offline checks fail silently. Changes are logged to `data/session-deck/update.log`.
+- **Not covered:** `herdr-revive`, the official `herdr-core` skill refresh, keybindings and `settings.json` hook registration — re-run the installer for those.
+- **Opt out:** set `HERDR_ORCHESTRATOR_AUTO_UPDATE=0` in the environment Herdr starts with.
+
 ## Default Keybindings Added
 
 | Action | Windows / Linux | macOS |

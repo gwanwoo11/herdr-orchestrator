@@ -217,6 +217,10 @@ if (-not $SkipMods) {
   New-Item -ItemType Directory -Force -Path $modsDir, $layoutsDir | Out-Null
 
   # 5a. session-deck + docview + docview-slots
+  # repo.txt tells session-deck's background auto-updater (mods/session-deck/updater.mjs) which clone to pull.
+  $deckData = Join-Path $appHome 'data\session-deck'
+  New-Item -ItemType Directory -Force -Path $deckData | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $deckData 'repo.txt'), "$root`n", (New-Object System.Text.UTF8Encoding($false)))
   foreach ($mod in 'session-deck', 'docview', 'docview-slots') {
     Sync-HerdrMod $mod
   }

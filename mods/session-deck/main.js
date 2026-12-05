@@ -19,7 +19,7 @@ export default class SessionDeck extends View {
   init(_props, cx) {
     const p = { ...modProps(), ..._props };
     this.isTabHost = p.role === "tabs";
-    if (this.isTabHost) { initTabs.call(this); return; }
+    if (this.isTabHost) { initTabs.call(this, cx); return; }
     this.overlay = p.overlay; this.bare = p.bare === true;
     this.mode = "sessions"; this.target = "auto"; this.remotes = [];
     this.provider = "all"; this.query = ""; this.days = "30"; this.scope = "current";

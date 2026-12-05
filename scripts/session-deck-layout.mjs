@@ -38,15 +38,20 @@ function herdrVersion(home) {
   try { return JSON.parse(fs.readFileSync(path.join(home, "update-notes.json"), "utf8")).last_run ?? null; } catch { return null; }
 }
 
+/** The session-deck layout text: derived from <home>/layouts/main.json, else the bundled <fallback>. */
+export function layoutText(home, fallback) {
+  try {
+    const main = JSON.parse(fs.readFileSync(path.join(home, "layouts", "main.json"), "utf8"));
+    return { text: JSON.stringify(deriveSessionDeck(main, herdrVersion(home)), null, 2) + "\n", note: "derived from shipped main.json" };
+  } catch (e) {
+    return { text: fs.readFileSync(fallback, "utf8"), note: `bundled copy; ${e.message}` };
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [home, fallback, out] = process.argv.slice(2);
   if (!home || !fallback || !out) { console.error("usage: session-deck-layout.mjs <home> <fallback> <out>"); process.exit(2); }
-  try {
-    const main = JSON.parse(fs.readFileSync(path.join(home, "layouts", "main.json"), "utf8"));
-    fs.writeFileSync(out, JSON.stringify(deriveSessionDeck(main, herdrVersion(home)), null, 2) + "\n");
-    console.log(`installed layout: ${out} (derived from shipped main.json)`);
-  } catch (e) {
-    fs.copyFileSync(fallback, out);
-    console.log(`installed layout: ${out} (bundled copy; ${e.message})`);
-  }
+  const { text, note } = layoutText(home, fallback);
+  fs.writeFileSync(out, text);
+  console.log(`installed layout: ${out} (${note})`);
 }

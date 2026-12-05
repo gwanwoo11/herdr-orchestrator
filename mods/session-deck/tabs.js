@@ -4,7 +4,7 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import * as gpuiBase from "gpui-base";
-import { spaces, panes, terminals, focused, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { spaces, panes, terminals, focused, checking, run, exec, appHome, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
@@ -52,7 +52,7 @@ function savedPanels() {
   return {};
 }
 
-export function initTabs() {
+export function initTabs(cx) {
   this.pressed = null;
   this.scroll = gpuiBase.ScrollHandle.new();
   this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
@@ -61,6 +61,18 @@ export function initTabs() {
   this.dockQueue = [];
   this.dockRunning = false;
   this.overflowTabs = {};
+  if (checking()) return;
+  // Auto-update: fast-forward the herdr-orchestrator clone and sync changed files (mods/session-deck/updater.mjs).
+  this.autoUpdating = false;
+  const autoUpdate = () => {
+    if (this.autoUpdating || window()?.visible === false) return;
+    this.autoUpdating = true;
+    exec("node", ["--no-warnings", appHome() + "/mods/session-deck/updater.mjs"], { timeout: 30000 })
+      .catch(() => {})
+      .finally(() => { this.autoUpdating = false; });
+  };
+  cx.timer.after(10000, autoUpdate);
+  cx.timer.every(15 * 60 * 1000, autoUpdate);
 }
 
 // Auto-dock newly spawned worker sub-agents (local OR remote) in a clean layout:

@@ -194,6 +194,9 @@ if [ "$SKIP_MODS" -eq 0 ]; then
   fi
 
   # 5a. session-deck + docview + docview-slots
+  # repo.txt tells session-deck's background auto-updater (mods/session-deck/updater.mjs) which clone to pull.
+  mkdir -p "$APP_HOME/data/session-deck"
+  printf '%s\n' "$ROOT" > "$APP_HOME/data/session-deck/repo.txt"
   for mod in session-deck docview docview-slots; do
     sync_mod "$mod"
   done
